@@ -47,7 +47,7 @@ export interface RolePermissions {
   photos: AccessLevel;
   staff: AccessLevel;
 
-  // 8 ключових налаштувань конструктора прав
+  // Ключові налаштування конструктора прав
   all_projects_access: boolean;
   all_clients_access: boolean;
   can_view_purchase_prices: boolean;
@@ -69,6 +69,11 @@ export interface RolePermissions {
   can_view_own_salary: boolean;
   can_view_fuel_expenses: boolean;
   can_view_own_car_compensation: boolean;
+
+  // Контроль узгоджень та захист власника
+  can_edit_owner: boolean;
+  requires_owner_finance_approval: boolean;
+  requires_exec_approval: boolean;
 }
 
 export interface RoleCatalogItem {
@@ -135,6 +140,10 @@ const FULL_ACCESS_PERMISSIONS: Omit<RolePermissions, "role" | "title_uk" | "leve
   can_view_own_salary: true,
   can_view_fuel_expenses: true,
   can_view_own_car_compensation: true,
+
+  can_edit_owner: true,
+  requires_owner_finance_approval: false,
+  requires_exec_approval: false,
 };
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
@@ -149,9 +158,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     title_uk: "Директор",
     level_group: "1. Керівництво",
     ...FULL_ACCESS_PERMISSIONS,
-    staff: "own", // керування через StaffManagement + узгодження власником
-    can_view_salaries: false,
-    can_view_all_salaries: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: true,
   },
   installation_manager: {
     role: "installation_manager",
@@ -163,13 +171,13 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     calendar: "full",
     team: "read",
     vehicles: "read",
-    warehouse: "read",
+    warehouse: "full", // списання/прихід/звітність по складу
     finances: "none",
     documents: "read",
     photos: "full",
     staff: "none",
     all_projects_access: true,
-    all_clients_access: false,
+    all_clients_access: true,
     can_view_purchase_prices: false,
     can_view_finances: false,
     can_view_salaries: false,
@@ -187,6 +195,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   site_foreman: {
     role: "site_foreman",
@@ -194,7 +205,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     level_group: "2. Монтажний відділ",
     large_projects: "own",
     quick_requests: "own",
-    clients: "own",
+    clients: "own", // бачить лише клієнтів поточних монтажів, не всю базу
     calendar: "own",
     team: "own",
     vehicles: "none",
@@ -222,6 +233,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   technician: {
     role: "technician",
@@ -257,6 +271,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   sales_lead: {
     role: "sales_lead",
@@ -292,6 +309,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   sales_manager: {
     role: "sales_manager",
@@ -327,6 +347,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   warehouse_manager: {
     role: "warehouse_manager",
@@ -340,7 +363,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     vehicles: "read",
     warehouse: "full",
     finances: "none",
-    documents: "read",
+    documents: "none",
     photos: "read",
     staff: "none",
     all_projects_access: true,
@@ -362,6 +385,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   warehouse_worker: {
     role: "warehouse_worker",
@@ -397,6 +423,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   purchasing_manager: {
     role: "purchasing_manager",
@@ -410,7 +439,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     vehicles: "none",
     warehouse: "full",
     finances: "none",
-    documents: "read",
+    documents: "none",
     photos: "none",
     staff: "none",
     all_projects_access: true,
@@ -432,6 +461,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   finance_manager: {
     role: "finance_manager",
@@ -453,8 +485,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_purchase_prices: true,
     can_view_finances: true,
     can_view_salaries: true,
-    can_approve_expenses: false,
-    can_delete_records: false,
+    can_approve_expenses: false, // затверджує з власником/директором
+    can_delete_records: false,   // затверджує з власником/директором
     can_export_data: true,
     can_view_company_turnover: true,
     can_view_company_profit: true,
@@ -467,6 +499,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: true,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: true,
   },
   accountant: {
     role: "accountant",
@@ -502,6 +537,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: true,
     can_view_own_car_compensation: false,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   fleet_manager: {
     role: "fleet_manager",
@@ -537,6 +575,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: true,
     can_view_own_car_compensation: true,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
   driver: {
     role: "driver",
@@ -572,5 +613,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SystemRole, RolePermissions> = {
     can_view_own_salary: true,
     can_view_fuel_expenses: false,
     can_view_own_car_compensation: true,
+    can_edit_owner: false,
+    requires_owner_finance_approval: false,
+    requires_exec_approval: false,
   },
 };

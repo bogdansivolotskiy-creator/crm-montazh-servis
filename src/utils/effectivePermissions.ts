@@ -28,6 +28,9 @@ export interface PermissionOverrides {
   can_view_fuel_expenses?: boolean;
   can_view_own_car_compensation?: boolean;
 
+  requires_owner_finance_approval?: boolean;
+  requires_exec_approval?: boolean;
+
   modules?: Partial<Record<CrmModuleKey, AccessLevel>>;
   blocked_modules?: CrmModuleKey[];
 }
@@ -70,7 +73,8 @@ export function computeEffectivePermissions(
 
   if (rows.length === 0) return null;
 
-  const isExecutive = activeRoles.includes("owner") || activeRoles.includes("director");
+  const isOwner = activeRoles.includes("owner");
+  const isDirector = activeRoles.includes("director");
   const base = rows[0];
 
   const merged: RolePermissions = {
@@ -113,9 +117,13 @@ export function computeEffectivePermissions(
     can_view_own_salary: rows.some((r) => r.can_view_own_salary),
     can_view_fuel_expenses: rows.some((r) => r.can_view_fuel_expenses),
     can_view_own_car_compensation: rows.some((r) => r.can_view_own_car_compensation),
+
+    can_edit_owner: isOwner,
+    requires_owner_finance_approval: !isOwner && isDirector,
+    requires_exec_approval: !isOwner && !isDirector && rows.some((r) => r.requires_exec_approval),
   };
 
-  if (isExecutive) {
+  if (isOwner || isDirector) {
     merged.staff = "full";
     merged.can_view_salaries = true;
     merged.can_view_all_salaries = true;
@@ -142,6 +150,8 @@ export function computeEffectivePermissions(
     "can_view_own_salary",
     "can_view_fuel_expenses",
     "can_view_own_car_compensation",
+    "requires_owner_finance_approval",
+    "requires_exec_approval",
   ];
 
   for (const key of boolKeys) {
@@ -149,6 +159,11 @@ export function computeEffectivePermissions(
     if (typeof val === "boolean") {
       (merged as unknown as Record<string, boolean>)[key] = val;
     }
+  }
+
+  // Жорстка гарантія: ніхто крім власника не може редагувати власника
+  if (!isOwner) {
+    merged.can_edit_owner = false;
   }
 
   if (overrides.can_view_finances === false) {
@@ -177,8 +192,8 @@ export function computeEffectivePermissions(
   }
 
   if (Array.isArray(overrides.blocked_modules)) {
-    for (const modKey of overrides.blocked_modules) {
-      if (MODULE_KEYS.includes(modKey)) {
+    for (const modKey of MODULE_KEYS) {
+      if (overrides.blocked_modules.includes(modKey)) {
         merged[modKey] = "none";
       }
     }
