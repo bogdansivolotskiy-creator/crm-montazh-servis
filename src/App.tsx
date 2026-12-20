@@ -216,27 +216,31 @@ export default function App() {
     )
   }, [profile, primaryRole, additionalRoles, permissionsMatrix, overrides])
 
-  const isOwner = primaryRole === 'owner'
+  const isExecutive = useMemo(
+    () => allRoles.some((r) => r === 'owner' || r === 'director'),
+    [allRoles]
+  )
+
   const canManageStaff =
-    isOwner ||
+    isExecutive ||
     effectivePermissions?.staff === 'full' ||
     effectivePermissions?.staff === 'own' ||
     effectivePermissions?.staff === 'read'
 
   const canSeeLargeProjects =
-    isOwner || (effectivePermissions?.large_projects ?? 'read') !== 'none'
+    isExecutive || (effectivePermissions?.large_projects ?? 'none') !== 'none'
   const canSeeQuickRequests =
-    isOwner || (effectivePermissions?.quick_requests ?? 'read') !== 'none'
+    isExecutive || (effectivePermissions?.quick_requests ?? 'none') !== 'none'
 
   const visibleSharedModules = useMemo(() => {
     return SHARED_MODULES.filter((mod) => {
       if (mod.id === 'staff') return canManageStaff
-      if (isOwner) return true
+      if (isExecutive) return true
       const level = effectivePermissions?.[mod.id]
-      if (!level) return mod.id !== 'finances'
+      if (!level) return false
       return level !== 'none'
     })
-  }, [canManageStaff, effectivePermissions, isOwner])
+  }, [canManageStaff, effectivePermissions, isExecutive])
 
   useEffect(() => {
     if (!profile) return
@@ -268,9 +272,7 @@ export default function App() {
   }, [allRoles])
 
   const hasElevatedAccess =
-    isOwner ||
-    primaryRole === 'director' ||
-    effectivePermissions?.can_view_finances === true
+    isExecutive || effectivePermissions?.can_view_finances === true
 
   if (authLoading) {
     return (
@@ -507,7 +509,9 @@ export default function App() {
               <WarehouseSection
                 currentUserId={session.user.id}
                 userRole={primaryRole}
+                userRoles={allRoles}
                 userName={userName}
+                effectivePermissions={effectivePermissions}
               />
             )}
 
@@ -515,7 +519,9 @@ export default function App() {
               <FinanceSection
                 currentUserId={session.user.id}
                 userRole={primaryRole}
+                userRoles={allRoles}
                 userName={userName}
+                effectivePermissions={effectivePermissions}
               />
             )}
 
@@ -523,7 +529,9 @@ export default function App() {
               <DocumentsSection
                 currentUserId={session.user.id}
                 userRole={primaryRole}
+                userRoles={allRoles}
                 userName={userName}
+                effectivePermissions={effectivePermissions}
               />
             )}
 

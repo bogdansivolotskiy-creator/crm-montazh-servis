@@ -11,14 +11,25 @@ export interface PermissionOverrides {
   all_clients_access?: boolean;
   can_view_purchase_prices?: boolean;
   can_view_finances?: boolean;
-  can_view_project_profit?: boolean;
-  can_view_project_budget?: boolean;
-  can_view_project_actual_costs?: boolean;
   can_view_salaries?: boolean;
   can_approve_expenses?: boolean;
   can_delete_records?: boolean;
   can_export_data?: boolean;
+
+  can_view_company_turnover?: boolean;
+  can_view_company_profit?: boolean;
+  can_view_project_profit?: boolean;
+  can_view_project_budget?: boolean;
+  can_view_project_actual_costs?: boolean;
+  can_view_project_material_budget?: boolean;
+  can_view_client_prices?: boolean;
+  can_view_all_salaries?: boolean;
+  can_view_own_salary?: boolean;
+  can_view_fuel_expenses?: boolean;
+  can_view_own_car_compensation?: boolean;
+
   modules?: Partial<Record<CrmModuleKey, AccessLevel>>;
+  blocked_modules?: CrmModuleKey[];
 }
 
 const ACCESS_RANK: Record<AccessLevel, number> = {
@@ -31,6 +42,20 @@ const ACCESS_RANK: Record<AccessLevel, number> = {
 function maxAccess(a: AccessLevel, b: AccessLevel): AccessLevel {
   return ACCESS_RANK[a] >= ACCESS_RANK[b] ? a : b;
 }
+
+const MODULE_KEYS: CrmModuleKey[] = [
+  "large_projects",
+  "quick_requests",
+  "clients",
+  "calendar",
+  "team",
+  "vehicles",
+  "warehouse",
+  "finances",
+  "documents",
+  "photos",
+  "staff",
+];
 
 export function computeEffectivePermissions(
   primaryRole: SystemRole,
@@ -45,9 +70,17 @@ export function computeEffectivePermissions(
 
   if (rows.length === 0) return null;
 
+  const isExecutive = activeRoles.includes("owner") || activeRoles.includes("director");
   const base = rows[0];
+
   const merged: RolePermissions = {
     ...base,
+    role: primaryRole,
+    title_uk:
+      activeRoles.length > 1
+        ? rows.map((r) => r.title_uk).join(" + ")
+        : base.title_uk,
+
     large_projects: rows.reduce((acc, r) => maxAccess(acc, r.large_projects), "none" as AccessLevel),
     quick_requests: rows.reduce((acc, r) => maxAccess(acc, r.quick_requests), "none" as AccessLevel),
     clients: rows.reduce((acc, r) => maxAccess(acc, r.clients), "none" as AccessLevel),
@@ -82,52 +115,71 @@ export function computeEffectivePermissions(
     can_view_own_car_compensation: rows.some((r) => r.can_view_own_car_compensation),
   };
 
-  if (typeof overrides.all_projects_access === "boolean") {
-    merged.all_projects_access = overrides.all_projects_access;
+  if (isExecutive) {
+    merged.staff = "full";
+    merged.can_view_salaries = true;
+    merged.can_view_all_salaries = true;
+    merged.can_view_finances = true;
   }
-  if (typeof overrides.all_clients_access === "boolean") {
-    merged.all_clients_access = overrides.all_clients_access;
-  }
-  if (typeof overrides.can_view_purchase_prices === "boolean") {
-    merged.can_view_purchase_prices = overrides.can_view_purchase_prices;
-  }
-  if (typeof overrides.can_view_finances === "boolean") {
-    merged.can_view_finances = overrides.can_view_finances;
-    if (!overrides.can_view_finances) {
-      merged.can_view_company_turnover = false;
-      merged.can_view_company_profit = false;
-      merged.can_view_project_profit = false;
-      merged.can_view_project_budget = false;
-      merged.can_view_project_actual_costs = false;
+
+  const boolKeys: (keyof PermissionOverrides)[] = [
+    "all_projects_access",
+    "all_clients_access",
+    "can_view_purchase_prices",
+    "can_view_finances",
+    "can_view_salaries",
+    "can_approve_expenses",
+    "can_delete_records",
+    "can_export_data",
+    "can_view_company_turnover",
+    "can_view_company_profit",
+    "can_view_project_profit",
+    "can_view_project_budget",
+    "can_view_project_actual_costs",
+    "can_view_project_material_budget",
+    "can_view_client_prices",
+    "can_view_all_salaries",
+    "can_view_own_salary",
+    "can_view_fuel_expenses",
+    "can_view_own_car_compensation",
+  ];
+
+  for (const key of boolKeys) {
+    const val = overrides[key];
+    if (typeof val === "boolean") {
+      (merged as unknown as Record<string, boolean>)[key] = val;
     }
   }
-  if (typeof overrides.can_view_project_profit === "boolean") {
-    merged.can_view_project_profit = overrides.can_view_project_profit;
+
+  if (overrides.can_view_finances === false) {
+    merged.finances = "none";
+    merged.can_view_company_turnover = false;
+    merged.can_view_company_profit = false;
+    merged.can_view_project_profit = false;
+    merged.can_view_project_budget = false;
+    merged.can_view_project_actual_costs = false;
+    merged.can_view_project_material_budget = false;
+    merged.can_view_client_prices = false;
+    merged.can_view_fuel_expenses = false;
   }
-  if (typeof overrides.can_view_project_budget === "boolean") {
-    merged.can_view_project_budget = overrides.can_view_project_budget;
-  }
-  if (typeof overrides.can_view_project_actual_costs === "boolean") {
-    merged.can_view_project_actual_costs = overrides.can_view_project_actual_costs;
-  }
-  if (typeof overrides.can_view_salaries === "boolean") {
-    merged.can_view_salaries = overrides.can_view_salaries;
-    merged.can_view_all_salaries = overrides.can_view_salaries;
-  }
-  if (typeof overrides.can_approve_expenses === "boolean") {
-    merged.can_approve_expenses = overrides.can_approve_expenses;
-  }
-  if (typeof overrides.can_delete_records === "boolean") {
-    merged.can_delete_records = overrides.can_delete_records;
-  }
-  if (typeof overrides.can_export_data === "boolean") {
-    merged.can_export_data = overrides.can_export_data;
+
+  if (overrides.can_view_salaries === false) {
+    merged.can_view_all_salaries = false;
   }
 
   if (overrides.modules) {
-    for (const [modKey, level] of Object.entries(overrides.modules)) {
+    for (const modKey of MODULE_KEYS) {
+      const level = overrides.modules[modKey];
       if (level) {
-        merged[modKey as CrmModuleKey] = level;
+        merged[modKey] = level;
+      }
+    }
+  }
+
+  if (Array.isArray(overrides.blocked_modules)) {
+    for (const modKey of overrides.blocked_modules) {
+      if (MODULE_KEYS.includes(modKey)) {
+        merged[modKey] = "none";
       }
     }
   }
