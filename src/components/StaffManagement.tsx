@@ -4,6 +4,8 @@ import {
   ASSIGNABLE_ROLES,
   ROLE_LABELS,
   SYSTEM_ROLES_CATALOG,
+  type AccessLevel,
+  type CrmModuleKey,
   type RolePermissions,
   type SystemRole,
 } from "../constants/roles";
@@ -43,7 +45,7 @@ interface StaffManagementProps {
 
 type StaffTab = "members" | "roles" | "matrix";
 
-const OVERRIDE_FLAGS: { key: keyof Omit<PermissionOverrides, "modules">; label: string }[] = [
+const OVERRIDE_FLAGS: { key: keyof PermissionOverrides; label: string }[] = [
   { key: "all_projects_access", label: "Доступ до всіх об'єктів (вимк. = тільки призначені)" },
   { key: "all_clients_access", label: "Доступ до всіх клієнтів (вимк. = тільки свої)" },
   { key: "can_view_purchase_prices", label: "Доступ до закупівельних цін" },
@@ -52,6 +54,22 @@ const OVERRIDE_FLAGS: { key: keyof Omit<PermissionOverrides, "modules">; label: 
   { key: "can_approve_expenses", label: "Дозвіл на затвердження витрат" },
   { key: "can_delete_records", label: "Дозвіл на видалення або скасування записів" },
   { key: "can_export_data", label: "Дозвіл на експорт інформації" },
+  { key: "requires_owner_finance_approval", label: "Фінанси потребують узгодження власника" },
+  { key: "requires_exec_approval", label: "Витрати/видалення потребують узгодження керівництва" },
+];
+
+const CONSTRUCTOR_MODULES: { key: CrmModuleKey; label: string }[] = [
+  { key: "large_projects", label: "Великі монтажі" },
+  { key: "quick_requests", label: "Швидкі заявки" },
+  { key: "clients", label: "Клієнти" },
+  { key: "calendar", label: "Календар" },
+  { key: "team", label: "Команда" },
+  { key: "vehicles", label: "Транспорт" },
+  { key: "warehouse", label: "Склад" },
+  { key: "finances", label: "Фінанси" },
+  { key: "documents", label: "Документи" },
+  { key: "photos", label: "Фото" },
+  { key: "staff", label: "Персонал" },
 ];
 
 export const StaffManagement: React.FC<StaffManagementProps> = ({
@@ -85,6 +103,14 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
   const isOwner = currentUserRole === "owner";
   const isDirector = currentUserRole === "director";
   const canManage = isOwner || isDirector;
+
+  const canModifyMember = (member: StaffMember): boolean => {
+    if (!canManage) return false;
+    if (member.id === currentUserId) return false;
+    if (member.role === "owner") return false;
+    if (isDirector && member.role === "director") return false;
+    return true;
+  };
 
   const loadStaff = async () => {
     setLoading(true);
@@ -163,13 +189,14 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
     setCopied(false);
 
     const normalizedEmail = email.trim().toLowerCase();
+    const roleToCreate: SystemRole = isDirector && role === "director" ? "installation_manager" : role;
 
     const { data, error } = await supabase.functions.invoke("rapid-processor", {
       body: {
         email: normalizedEmail,
         password,
         full_name: fullName.trim(),
-        role,
+        role: roleToCreate,
       },
     });
 
@@ -197,7 +224,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
       `Посилання: ${window.location.origin}`,
       `Email: ${normalizedEmail}`,
       `Пароль: ${password}`,
-      `Роль: ${ROLE_LABELS[role] || role}`,
+      `Роль: ${ROLE_LABELS[roleToCreate] || roleToCreate}`,
     ].join("\n");
 
     setCredentialsBox(shareText);
@@ -224,12 +251,16 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
 
     const cleanedAdditional = proposedAdditionalRoles.filter((r) => r !== proposedRole);
 
-    // Закриваємо попередні pending-заявки по цьому працівнику, щоб не дублювати
-    await supabase
+    const { error: delErr } = await supabase
       .from("role_change_requests")
       .delete()
       .eq("target_user_id", member.id)
       .eq("status", "pending");
+
+    if (delErr) {
+      setErrorMsg("Не вдалося оновити чергу заявок: " + delErr.message);
+      return;
+    }
 
     const { error } = await supabase.from("role_change_requests").insert({
       company_id: resolvedCompanyId,
@@ -253,8 +284,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
   };
 
   const handleRoleChange = async (member: StaffMember, nextRole: SystemRole) => {
-    if (!canManage) return;
-    if (member.role === "owner" || member.id === currentUserId) return;
+    if (!canModifyMember(member)) return;
     if (member.role === nextRole) return;
 
     setBusyId(member.id);
@@ -295,8 +325,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
   };
 
   const handleToggleActive = async (member: StaffMember) => {
-    if (!canManage) return;
-    if (member.role === "owner" || member.id === currentUserId) return;
+    if (!canModifyMember(member)) return;
 
     const nextActive = !member.is_active;
     setBusyId(member.id);
@@ -356,23 +385,51 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
     );
   };
 
-  const cycleOverrideFlag = (key: keyof Omit<PermissionOverrides, "modules">) => {
+  const cycleOverrideFlag = (key: keyof PermissionOverrides) => {
     setDraftOverrides((prev) => {
       const current = prev[key];
-      const next = { ...prev };
+      const next: PermissionOverrides = { ...prev };
       if (current === undefined) {
-        next[key] = false;
+        (next as Record<string, boolean>)[key] = false;
       } else if (current === false) {
-        next[key] = true;
+        (next as Record<string, boolean>)[key] = true;
       } else {
-        delete next[key];
+        delete (next as Record<string, unknown>)[key];
       }
       return next;
     });
   };
 
+  const setModuleOverride = (modKey: CrmModuleKey, value: AccessLevel | "default") => {
+    setDraftOverrides((prev) => {
+      const nextModules = { ...(prev.modules || {}) };
+      if (value === "default") {
+        delete nextModules[modKey];
+      } else {
+        nextModules[modKey] = value;
+      }
+      return {
+        ...prev,
+        modules: nextModules,
+      };
+    });
+  };
+
+  const toggleBlockedModule = (modKey: CrmModuleKey) => {
+    setDraftOverrides((prev) => {
+      const current = Array.isArray(prev.blocked_modules) ? prev.blocked_modules : [];
+      const nextBlocked = current.includes(modKey)
+        ? current.filter((k) => k !== modKey)
+        : [...current, modKey];
+      return {
+        ...prev,
+        blocked_modules: nextBlocked,
+      };
+    });
+  };
+
   const handleSaveConstructor = async (member: StaffMember) => {
-    if (!canManage) return;
+    if (!canModifyMember(member)) return;
     setBusyId(member.id);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -535,7 +592,6 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
         </div>
       )}
 
-      {/* Черга узгодження змін ролей від директора */}
       {activeTab === "members" && pendingRequests.length > 0 && (
         <div className="p-4 rounded-xl border border-amber-300 bg-amber-50 space-y-3">
           <div className="text-sm font-bold text-amber-900">
@@ -639,11 +695,13 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                     onChange={(e) => setRole(e.target.value as SystemRole)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-sm"
                   >
-                    {ASSIGNABLE_ROLES.map((r) => (
-                      <option key={r.value} value={r.value}>
-                        {r.code}. {r.label} — {r.subtitle}
-                      </option>
-                    ))}
+                    {ASSIGNABLE_ROLES.filter((r) => !(isDirector && r.value === "director")).map(
+                      (r) => (
+                        <option key={r.value} value={r.value}>
+                          {r.code}. {r.label} — {r.subtitle}
+                        </option>
+                      )
+                    )}
                   </select>
                   {selectedRoleMeta && (
                     <p className="text-xs text-slate-500 mt-1">
@@ -753,8 +811,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {staff.map((member) => {
                       const isRowBusy = busyId === member.id;
-                      const canModify =
-                        canManage && member.role !== "owner" && member.id !== currentUserId;
+                      const canModify = canModifyMember(member);
                       const extraRoles = Array.isArray(member.additional_roles)
                         ? member.additional_roles
                         : [];
@@ -773,7 +830,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                               {member.email}
                             </td>
                             <td className="py-3 pr-3 space-y-1">
-                              {member.role === "owner" || !canModify ? (
+                              {!canModify ? (
                                 <span className="inline-block px-2.5 py-1 rounded-md bg-slate-100 text-slate-800 text-xs font-semibold">
                                   {ROLE_LABELS[member.role] || member.role}
                                 </span>
@@ -786,7 +843,9 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                                   }
                                   className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-medium disabled:opacity-50"
                                 >
-                                  {ASSIGNABLE_ROLES.map((r) => (
+                                  {ASSIGNABLE_ROLES.filter(
+                                    (r) => !(isDirector && r.value === "director")
+                                  ).map((r) => (
                                     <option key={r.value} value={r.value}>
                                       {r.code}. {r.label}
                                     </option>
@@ -844,7 +903,7 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                                     </button>
                                   </>
                                 ) : (
-                                  <span className="text-xs text-slate-400">—</span>
+                                  <span className="text-xs text-slate-400">Захищено</span>
                                 )}
                               </td>
                             )}
@@ -860,12 +919,12 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
                                     </div>
                                     <select
                                       value={draftPrimaryRole}
-                                      onChange={(e) =>
-                                        setDraftPrimaryRole(e.target.value as SystemRole)
-                                      }
+                                      onChange={(e) => setDraftPrimaryRole(e.target.value as SystemRole)}
                                       className="px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-medium"
                                     >
-                                      {ASSIGNABLE_ROLES.map((r) => (
+                                      {ASSIGNABLE_ROLES.filter(
+                                        (r) => !(isDirector && r.value === "director")
+                                      ).map((r) => (
                                         <option key={r.value} value={r.value}>
                                           {r.code}. {r.label}
                                         </option>
@@ -875,92 +934,141 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
 
                                   <div>
                                     <div className="text-xs font-bold uppercase text-slate-600 mb-2">
-                                      2. Суміщення ролей (додаткові посади до «
-                                      {ROLE_LABELS[draftPrimaryRole] || draftPrimaryRole}»)
+                                      2. Суміщення ролей
                                     </div>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                    <div className="flex flex-wrap gap-2">
                                       {ASSIGNABLE_ROLES.filter(
-                                        (r) => r.value !== draftPrimaryRole
+                                        (r) =>
+                                          r.value !== draftPrimaryRole &&
+                                          !(isDirector && r.value === "director")
                                       ).map((r) => {
-                                        const checked = draftAdditionalRoles.includes(r.value);
-                                        return (
-                                          <label
-                                            key={r.value}
-                                            className="flex items-center gap-2 p-2 rounded-lg border border-slate-200 bg-white text-xs cursor-pointer"
-                                          >
-                                            <input
-                                              type="checkbox"
-                                              checked={checked}
-                                              onChange={() => toggleAdditionalRole(r.value)}
-                                            />
-                                            <span>
-                                              {r.code}. {r.label}
-                                            </span>
-                                          </label>
-                                        );
-                                      })}
-                                    </div>
-                                  </div>
-
-                                  <div>
-                                    <div className="text-xs font-bold uppercase text-slate-600 mb-1">
-                                      3. Точкові правила та ручні заборони (натисніть для
-                                      перемикання)
-                                    </div>
-                                    <p className="text-[11px] text-slate-500 mb-2">
-                                      Сірий = за роллю · Червоний = заборонено вручну · Зелений =
-                                      дозволено вручну
-                                    </p>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                      {OVERRIDE_FLAGS.map((flag) => {
-                                        const val = draftOverrides[flag.key];
-                                        const stateBadge =
-                                          val === false
-                                            ? "bg-red-100 text-red-800 border-red-300"
-                                            : val === true
-                                            ? "bg-green-100 text-green-800 border-green-300"
-                                            : "bg-white text-slate-700 border-slate-200";
-                                        const stateText =
-                                          val === false
-                                            ? "Заборонено"
-                                            : val === true
-                                            ? "Дозволено"
-                                            : "За роллю";
-
+                                        const active = draftAdditionalRoles.includes(r.value);
                                         return (
                                           <button
-                                            key={flag.key}
+                                            key={r.value}
                                             type="button"
-                                            onClick={() => cycleOverrideFlag(flag.key)}
-                                            className={`flex items-center justify-between gap-2 p-2.5 rounded-lg border text-left text-xs cursor-pointer ${stateBadge}`}
+                                            onClick={() => toggleAdditionalRole(r.value)}
+                                            className={`px-2.5 py-1 rounded-lg text-xs font-medium border cursor-pointer ${
+                                              active
+                                                ? "bg-blue-600 text-white border-blue-600"
+                                                : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+                                            }`}
                                           >
-                                            <span>{flag.label}</span>
-                                            <span className="font-bold whitespace-nowrap">
-                                              {stateText}
-                                            </span>
+                                            {active ? "✓ " : "+ "}
+                                            {r.code}. {r.label}
                                           </button>
                                         );
                                       })}
                                     </div>
                                   </div>
 
-                                  <div className="flex justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => setEditingMemberId(null)}
-                                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium cursor-pointer"
-                                    >
-                                      Скасувати
-                                    </button>
+                                  <div>
+                                    <div className="text-xs font-bold uppercase text-slate-600 mb-2">
+                                      3. Перевизначення прапорців (клік: авто → вимк → увімк)
+                                    </div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                      {OVERRIDE_FLAGS.map((flag) => {
+                                        const val = draftOverrides[flag.key];
+                                        const badge =
+                                          val === true
+                                            ? "УВІМК"
+                                            : val === false
+                                            ? "ВИМК"
+                                            : "АВТО";
+                                        const cls =
+                                          val === true
+                                            ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+                                            : val === false
+                                            ? "bg-red-50 border-red-300 text-red-900"
+                                            : "bg-white border-slate-300 text-slate-700";
+
+                                        return (
+                                          <button
+                                            key={String(flag.key)}
+                                            type="button"
+                                            onClick={() => cycleOverrideFlag(flag.key)}
+                                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs text-left cursor-pointer ${cls}`}
+                                          >
+                                            <span>{flag.label}</span>
+                                            <span className="font-bold shrink-0">{badge}</span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <div className="text-xs font-bold uppercase text-slate-600 mb-2">
+                                      4. Модулі та блокування
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                      {CONSTRUCTOR_MODULES.map((mod) => {
+                                        const currentMod =
+                                          draftOverrides.modules?.[mod.key] ?? "default";
+                                        const isBlocked = Boolean(
+                                          draftOverrides.blocked_modules?.includes(mod.key)
+                                        );
+
+                                        return (
+                                          <div
+                                            key={mod.key}
+                                            className="p-2.5 rounded-lg border border-slate-200 bg-white flex items-center justify-between gap-2 text-xs"
+                                          >
+                                            <span className="font-medium text-slate-800 truncate">
+                                              {mod.label}
+                                            </span>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                              <select
+                                                value={currentMod}
+                                                onChange={(e) =>
+                                                  setModuleOverride(
+                                                    mod.key,
+                                                    e.target.value as AccessLevel | "default"
+                                                  )
+                                                }
+                                                className="px-1.5 py-1 border border-slate-300 rounded bg-white text-[11px]"
+                                              >
+                                                <option value="default">Авто</option>
+                                                <option value="none">none</option>
+                                                <option value="own">own</option>
+                                                <option value="read">read</option>
+                                                <option value="full">full</option>
+                                              </select>
+                                              <button
+                                                type="button"
+                                                onClick={() => toggleBlockedModule(mod.key)}
+                                                className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                                                  isBlocked
+                                                    ? "bg-red-600 text-white"
+                                                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                                }`}
+                                              >
+                                                {isBlocked ? "Блок" : "OK"}
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 pt-1">
                                     <button
                                       type="button"
                                       disabled={isRowBusy}
                                       onClick={() => void handleSaveConstructor(member)}
-                                      className="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium cursor-pointer"
+                                      className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
                                     >
                                       {isDirector
                                         ? "Надіслати на узгодження власнику"
                                         : "Зберегти права"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingMemberId(null)}
+                                      className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium cursor-pointer"
+                                    >
+                                      Скасувати
                                     </button>
                                   </div>
                                 </div>
@@ -979,24 +1087,21 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
       )}
 
       {activeTab === "roles" && (
-        <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-2xs space-y-4">
+        <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-2xs space-y-3">
           <h2 className="text-base sm:text-lg font-bold text-slate-900">
-            Рекомендований набір системних ролей (01–14)
+            Каталог ролей системи (14)
           </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {SYSTEM_ROLES_CATALOG.map((item) => (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {SYSTEM_ROLES_CATALOG.map((r) => (
               <div
-                key={item.value}
-                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/50 space-y-1"
+                key={r.value}
+                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 space-y-1"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold px-2 py-0.5 rounded bg-slate-900 text-white">
-                    {item.code}
-                  </span>
-                  <span className="text-[11px] text-slate-400">{item.group}</span>
+                <div className="text-xs font-semibold text-slate-400">{r.group}</div>
+                <div className="text-sm font-bold text-slate-900">
+                  {r.code} · {r.label}
                 </div>
-                <div className="font-bold text-sm text-slate-900">{item.label}</div>
-                <div className="text-xs text-slate-600">{item.subtitle}</div>
+                <div className="text-xs text-slate-600">{r.subtitle}</div>
               </div>
             ))}
           </div>
@@ -1004,49 +1109,44 @@ export const StaffManagement: React.FC<StaffManagementProps> = ({
       )}
 
       {activeTab === "matrix" && (
-        <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-2xs space-y-4 overflow-x-auto">
+        <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-2xs space-y-3 overflow-x-auto">
           <h2 className="text-base sm:text-lg font-bold text-slate-900">
-            Матриця прав доступу по модулях
+            Матриця прав доступу (з БД)
           </h2>
-          {matrix.length === 0 ? (
-            <p className="text-xs text-slate-500">
-              Матриця прав у таблиці role_permissions ще не завантажена. Перевірте SQL-скрипт у
-              Supabase.
-            </p>
-          ) : (
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
-                  <th className="py-2 pr-3">Роль</th>
-                  <th className="py-2 px-2">Монтажі</th>
-                  <th className="py-2 px-2">Заявки</th>
-                  <th className="py-2 px-2">Клієнти</th>
-                  <th className="py-2 px-2">Склад</th>
-                  <th className="py-2 px-2">Фінанси</th>
-                  <th className="py-2 px-2">Транспорт</th>
-                  <th className="py-2 px-2">Закуп. ціни</th>
-                  <th className="py-2 px-2">Зарплати</th>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500">
+                <th className="py-2 pr-3">Роль</th>
+                <th className="py-2 px-2">Проєкти</th>
+                <th className="py-2 px-2">Заявки</th>
+                <th className="py-2 px-2">Клієнти</th>
+                <th className="py-2 px-2">Склад</th>
+                <th className="py-2 px-2">Фінанси</th>
+                <th className="py-2 px-2">Документи</th>
+                <th className="py-2 px-2">Узгодження</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {matrix.map((row) => (
+                <tr key={row.role}>
+                  <td className="py-2 pr-3 font-semibold text-slate-900">{row.title_uk}</td>
+                  <td className="py-2 px-2">{row.large_projects}</td>
+                  <td className="py-2 px-2">{row.quick_requests}</td>
+                  <td className="py-2 px-2">{row.clients}</td>
+                  <td className="py-2 px-2">{row.warehouse}</td>
+                  <td className="py-2 px-2">{row.finances}</td>
+                  <td className="py-2 px-2">{row.documents}</td>
+                  <td className="py-2 px-2">
+                    {row.requires_owner_finance_approval
+                      ? "Власник (фін.)"
+                      : row.requires_exec_approval
+                      ? "Керівництво"
+                      : "—"}
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {matrix.map((row) => (
-                  <tr key={row.role}>
-                    <td className="py-2 pr-3 font-semibold text-slate-900 whitespace-nowrap">
-                      {ROLE_LABELS[row.role] || row.title_uk}
-                    </td>
-                    <td className="py-2 px-2">{row.large_projects}</td>
-                    <td className="py-2 px-2">{row.quick_requests}</td>
-                    <td className="py-2 px-2">{row.clients}</td>
-                    <td className="py-2 px-2">{row.warehouse}</td>
-                    <td className="py-2 px-2">{row.finances}</td>
-                    <td className="py-2 px-2">{row.vehicles}</td>
-                    <td className="py-2 px-2">{row.can_view_purchase_prices ? "Так" : "Ні"}</td>
-                    <td className="py-2 px-2">{row.can_view_salaries ? "Так" : "Ні"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

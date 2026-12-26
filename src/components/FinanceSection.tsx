@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { RolePermissions } from '../constants/roles'
 import {
   CURRENCY_META,
   convertCurrency,
@@ -21,7 +22,9 @@ import {
 interface FinanceSectionProps {
   currentUserId?: string
   userRole?: string
+  userRoles?: string[]
   userName?: string
+  effectivePermissions?: RolePermissions | null
 }
 
 const TX_TYPE_LABELS: Record<FinanceTxType, string> = {
@@ -49,10 +52,47 @@ const OVERHEAD_CATEGORIES = [
 
 export default function FinanceSection({
   currentUserId,
-  userRole = 'worker',
+  userRole = 'technician',
+  userRoles = [],
   userName = 'Користувач',
+  effectivePermissions,
 }: FinanceSectionProps) {
-  const access = useMemo(() => getFinanceAccess(userRole), [userRole])
+  const baseAccess = useMemo(() => getFinanceAccess(userRole), [userRole])
+
+  const rolesList = useMemo(
+    () => (userRoles.length > 0 ? userRoles : [userRole]),
+    [userRoles, userRole]
+  )
+  const isOwner = rolesList.includes('owner')
+  const isDirector = rolesList.includes('director')
+
+  const access = useMemo(() => {
+    const canViewFinance = effectivePermissions?.can_view_finances ?? baseAccess.canViewFinance
+    const canViewCompanyProfit =
+      effectivePermissions?.can_view_company_profit ?? baseAccess.canViewMarginsAndOverhead
+    const canViewProjectProfit =
+      effectivePermissions?.can_view_project_profit ?? baseAccess.canViewMarginsAndOverhead
+    const requiresOwnerFinanceApproval =
+      effectivePermissions?.requires_owner_finance_approval ?? (isDirector && !isOwner)
+    const requiresExecApproval = effectivePermissions?.requires_exec_approval ?? false
+
+    const canApproveExpenses =
+      effectivePermissions?.can_approve_expenses ?? (isOwner || isDirector)
+    const canDeleteRecords =
+      (effectivePermissions?.can_delete_records ?? (isOwner || isDirector)) &&
+      !requiresOwnerFinanceApproval
+
+    return {
+      ...baseAccess,
+      canViewFinance,
+      canViewMarginsAndOverhead: canViewCompanyProfit,
+      canViewProjectProfit,
+      canApproveExpenses,
+      canDeleteRecords,
+      requiresOwnerFinanceApproval,
+      requiresExecApproval,
+    }
+  }, [baseAccess, effectivePermissions, isOwner, isDirector])
 
   const [displayCurrency, setDisplayCurrency] = useState<CurrencyCode>('EUR')
   const [tab, setTab] = useState<'summary' | 'transactions' | 'budgets' | 'overhead'>('summary')
@@ -114,7 +154,7 @@ export default function FinanceSection({
   }, [access.canViewFinance, displayCurrency])
 
   useEffect(() => {
-    loadAll()
+    void loadAll()
   }, [loadAll])
 
   useEffect(() => {
@@ -168,10 +208,11 @@ export default function FinanceSection({
       const totalProjectCost = auto.materialsPurchaseCost + auto.laborCost + directExpenses
       const projectBalance = totalProjectRevenue - totalProjectCost
 
-      const effectiveRevenue = clientPaid > 0 ? clientPaid : contract
-      const grossProfit = effectiveRevenue - totalProjectCost
+      const grossProfit = totalProjectRevenue - totalProjectCost
       const marginPercent =
-        effectiveRevenue > 0 ? Number(((grossProfit / effectiveRevenue) * 100).toFixed(1)) : 0
+        totalProjectRevenue > 0
+          ? Number(((grossProfit / totalProjectRevenue) * 100).toFixed(1))
+          : 0
 
       return {
         projectId: p.id,
@@ -216,8 +257,7 @@ export default function FinanceSection({
     )
     const totalLaborCost = Object.values(autoCosts).reduce((acc, x) => acc + x.laborCost, 0)
 
-    const allCosts =
-      totalWarehouseCost + totalLaborCost + totalProjectExpense + totalOverhead
+    const allCosts = totalWarehouseCost + totalLaborCost + totalProjectExpense + totalOverhead
     const netProfit = totalIncome - allCosts
 
     return {
@@ -241,13 +281,30 @@ export default function FinanceSection({
     })
   }, [transactions, access.canViewMarginsAndOverhead, filterType, filterProject])
 
+  const canSubmitExpense = !access.requiresExecApproval || access.canApproveExpenses
+
   async function handleCreateTx(e: React.FormEvent) {
     e.preventDefault()
     if (!Number(txAmount) || Number(txAmount) <= 0) return
     setErrorMsg(null)
     setStatusMsg(null)
+
+    const isExpense = txType === 'project_expense' || txType === 'overhead_expense'
+    if (isExpense && !canSubmitExpense) {
+      setErrorMsg(
+        'Проведення витрат потребує узгодження власника або директора (вимкнено самостійне затвердження).'
+      )
+      return
+    }
+
     setSavingTx(true)
     try {
+      const approvalTag =
+        isExpense && access.requiresOwnerFinanceApproval
+          ? '[ПОТРЕБУЄ УЗГОДЖЕННЯ ВЛАСНИКА]'
+          : ''
+      const mergedNotes = [approvalTag, txNotes.trim()].filter(Boolean).join(' ')
+
       await createFinanceTransaction({
         tx_type: txType,
         category: txCategory,
@@ -258,14 +315,18 @@ export default function FinanceSection({
         tx_date: txDate,
         payment_method: txMethod,
         counterparty: txCounterparty,
-        notes: txNotes,
+        notes: mergedNotes,
         created_by: currentUserId || null,
         created_by_name: userName,
       })
       setTxAmount('')
       setTxCounterparty('')
       setTxNotes('')
-      setStatusMsg('Фінансову операцію збережено')
+      setStatusMsg(
+        isExpense && access.requiresOwnerFinanceApproval
+          ? 'Операцію збережено з позначкою узгодження власника'
+          : 'Фінансову операцію збережено'
+      )
       await loadAll()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Помилка збереження операції')
@@ -299,6 +360,16 @@ export default function FinanceSection({
   }
 
   async function handleDeleteTx(id: string) {
+    setErrorMsg(null)
+    setStatusMsg(null)
+    if (!access.canDeleteRecords) {
+      setErrorMsg(
+        access.requiresOwnerFinanceApproval
+          ? 'Видалення фінансових записів потребує прямого підтвердження власника.'
+          : 'Видалення фінансових записів заблоковано.'
+      )
+      return
+    }
     try {
       await deleteFinanceTransaction(id)
       setStatusMsg('Запис видалено')
@@ -325,6 +396,9 @@ export default function FinanceSection({
           </h2>
           <p className="text-xs text-slate-500">
             Автопідсумування кожного проєкту, матеріали зі складу та години з команди
+            {access.requiresOwnerFinanceApproval
+              ? ' · Витрати та видалення узгоджуються з власником'
+              : ''}
           </p>
         </div>
 
@@ -335,11 +409,7 @@ export default function FinanceSection({
               <button
                 key={code}
                 type="button"
-                onClick={() => {
-                  setDisplayCurrency(code)
-                  setTxCurrency(code)
-                  setBudgetCurrency(code)
-                }}
+                onClick={() => setDisplayCurrency(code)}
                 className={`px-2 py-0.5 rounded-lg text-xs font-semibold cursor-pointer ${
                   displayCurrency === code
                     ? 'bg-emerald-600 text-white'
@@ -417,10 +487,10 @@ export default function FinanceSection({
         ) : (
           <div className="rounded-xl p-3.5 border bg-slate-50/80 border-slate-200 col-span-2">
             <div className="text-sm font-semibold text-slate-700">
-              Режим менеджера: доступні доходи, кошториси та клієнтські суми матеріалів
+              Обмежений фінансовий режим: прибуток компанії приховано
             </div>
             <div className="text-xs text-slate-500 mt-0.5">
-              Закупівельна собівартість, зарплати та чиста маржа відкриті лише для власника
+              Доступні доходи, кошториси та клієнтські суми матеріалів згідно з роллю
             </div>
           </div>
         )}
@@ -442,425 +512,183 @@ export default function FinanceSection({
           Розрахунок фінансових показників...
         </div>
       ) : tab === 'summary' ? (
-        <div className="space-y-5">
-          {/* АВТОПІДСУМУВАННЯ КОЖНОГО ПРОЄКТУ */}
-          <div className="space-y-2.5">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Автопідсумування кожного проєкту та швидкої заявки
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {summaryRows.map((row) => (
-                <div
-                  key={row.projectId}
-                  className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5 shadow-2xs"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-bold text-slate-900 text-sm">{row.projectTitle}</div>
-                      <div className="text-[11px] text-slate-500">{row.projectType}</div>
-                    </div>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                        row.projectBalance > 0
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : row.projectBalance < 0
-                          ? 'bg-red-100 text-red-800'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {row.projectBalance > 0
-                        ? `+${formatMoney(row.projectBalance, displayCurrency)}`
-                        : formatMoney(row.projectBalance, displayCurrency)}
-                    </span>
-                  </div>
-
-                  <div className="border-t border-slate-100 pt-2 space-y-1 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Оплати клієнта:</span>
-                      <span className="font-semibold text-emerald-700">
-                        {formatMoney(row.clientPaid, displayCurrency)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Матеріали (клієнтська ціна):</span>
-                      <span className="font-medium text-slate-800">
-                        {formatMoney(row.materialsClientRevenue, displayCurrency)}
-                      </span>
-                    </div>
-
-                    {access.canViewMarginsAndOverhead && (
-                      <>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Матеріали (закупка зі складу):</span>
-                          <span className="text-slate-700">
-                            -{formatMoney(row.materialsPurchaseCost, displayCurrency)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Команда ({row.laborHours} год):</span>
-                          <span className="text-slate-700">
-                            -{formatMoney(row.laborCost, displayCurrency)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Прямі витрати по проєкту:</span>
-                          <span className="text-slate-700">
-                            -{formatMoney(row.directExpenses, displayCurrency)}
-                          </span>
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="border-t border-slate-200 pt-2 flex items-center justify-between text-xs font-bold">
-                    <span className="text-slate-700">Підсумок проєкту:</span>
-                    <span className="text-slate-900">
-                      Дохід {formatMoney(row.totalProjectRevenue, displayCurrency)}
-                      {access.canViewMarginsAndOverhead
-                        ? ` · Витрати ${formatMoney(row.totalProjectCost, displayCurrency)}`
-                        : ''}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* ОКРЕМА ПІДСУМКОВА ТАБЛИЦЯ */}
-          <div className="space-y-2">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Підсумкова таблиця доходів і собівартості
-            </div>
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <th className="py-2.5 px-3 font-semibold">Об’єкт / Заявка</th>
-                    <th className="py-2.5 px-3 font-semibold">Кошторис / Договір</th>
-                    <th className="py-2.5 px-3 font-semibold text-emerald-800">Отримано (Дохід)</th>
-                    <th className="py-2.5 px-3 font-semibold">Борг клієнта</th>
-                    <th className="py-2.5 px-3 font-semibold">Матеріали (клієнт)</th>
-                    {access.canViewMarginsAndOverhead && (
-                      <>
-                        <th className="py-2.5 px-3 font-semibold">Матеріали (закупка)</th>
-                        <th className="py-2.5 px-3 font-semibold">Робота (табель)</th>
-                        <th className="py-2.5 px-3 font-semibold">Прямі витрати</th>
-                        <th className="py-2.5 px-3 font-semibold">Чистий прибуток</th>
-                        <th className="py-2.5 px-3 font-semibold">Маржа</th>
-                      </>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {summaryRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="py-8 text-center text-slate-500">
-                        Об’єктів поки немає. Створіть об’єкт або швидку заявку, щоб бачити фінансовий підсумок.
-                      </td>
-                    </tr>
-                  ) : (
-                    summaryRows.map((row) => (
-                      <tr key={row.projectId} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold text-slate-900">{row.projectTitle}</div>
-                          <div className="text-[11px] text-slate-500">{row.projectType}</div>
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-800">
-                          {formatMoney(row.contractAmount, displayCurrency)}
-                        </td>
-                        <td className="py-2.5 px-3 font-bold text-emerald-700">
-                          {formatMoney(row.clientPaid, displayCurrency)}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-700">
-                          {row.clientDebt > 0 ? (
-                            <span className="text-amber-700 font-medium">
-                              {formatMoney(row.clientDebt, displayCurrency)}
-                            </span>
-                          ) : (
-                            '0.00'
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-800">
-                          {formatMoney(row.materialsClientRevenue, displayCurrency)}
-                        </td>
-                        {access.canViewMarginsAndOverhead && (
-                          <>
-                            <td className="py-2.5 px-3 text-slate-700">
-                              {formatMoney(row.materialsPurchaseCost, displayCurrency)}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-700">
-                              {formatMoney(row.laborCost, displayCurrency)}
-                              {row.laborHours > 0 && (
-                                <span className="block text-[11px] text-slate-400">
-                                  {row.laborHours} год
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-700">
-                              {formatMoney(row.directExpenses, displayCurrency)}
-                            </td>
-                            <td
-                              className={`py-2.5 px-3 font-bold ${
-                                row.grossProfit >= 0 ? 'text-emerald-800' : 'text-red-700'
-                              }`}
-                            >
-                              {formatMoney(row.grossProfit, displayCurrency)}
-                            </td>
-                            <td className="py-2.5 px-3 font-semibold text-slate-800">
-                              {row.marginPercent}%
-                            </td>
-                          </>
-                        )}
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-                {summaryRows.length > 0 && (
-                  <tfoot>
-                    <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-bold text-slate-900">
-                      <td className="py-2.5 px-3">РАЗОМ ПО ОБ’ЄКТАХ</td>
-                      <td className="py-2.5 px-3">
-                        {formatMoney(
-                          summaryRows.reduce((a, b) => a + b.contractAmount, 0),
-                          displayCurrency
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-emerald-800">
-                        {formatMoney(
-                          summaryRows.reduce((a, b) => a + b.clientPaid, 0),
-                          displayCurrency
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-amber-800">
-                        {formatMoney(
-                          summaryRows.reduce((a, b) => a + b.clientDebt, 0),
-                          displayCurrency
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {formatMoney(
-                          summaryRows.reduce((a, b) => a + b.materialsClientRevenue, 0),
-                          displayCurrency
-                        )}
-                      </td>
-                      {access.canViewMarginsAndOverhead && (
-                        <>
-                          <td className="py-2.5 px-3">
-                            {formatMoney(
-                              summaryRows.reduce((a, b) => a + b.materialsPurchaseCost, 0),
-                              displayCurrency
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            {formatMoney(
-                              summaryRows.reduce((a, b) => a + b.laborCost, 0),
-                              displayCurrency
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            {formatMoney(
-                              summaryRows.reduce((a, b) => a + b.directExpenses, 0),
-                              displayCurrency
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-emerald-900">
-                            {formatMoney(
-                              summaryRows.reduce((a, b) => a + b.grossProfit, 0),
-                              displayCurrency
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3">—</td>
-                        </>
-                      )}
-                    </tr>
-                  </tfoot>
+        <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+          <table className="w-full text-left border-collapse text-xs sm:text-sm">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <th className="py-2.5 px-3 font-semibold">Об’єкт / Заявка</th>
+                <th className="py-2.5 px-3 font-semibold">Кошторис</th>
+                <th className="py-2.5 px-3 font-semibold text-emerald-800">Отримано</th>
+                <th className="py-2.5 px-3 font-semibold">Борг</th>
+                <th className="py-2.5 px-3 font-semibold">Матеріали (клієнт)</th>
+                {access.canViewProjectProfit && (
+                  <>
+                    <th className="py-2.5 px-3 font-semibold">Собівартість</th>
+                    <th className="py-2.5 px-3 font-semibold">Прибуток (факт)</th>
+                    <th className="py-2.5 px-3 font-semibold">Маржа</th>
+                  </>
                 )}
-              </table>
-            </div>
-          </div>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {summaryRows.map((row) => (
+                <tr key={row.projectId} className="hover:bg-slate-50/70">
+                  <td className="py-2.5 px-3 font-semibold text-slate-900">{row.projectTitle}</td>
+                  <td className="py-2.5 px-3">{formatMoney(row.contractAmount, displayCurrency)}</td>
+                  <td className="py-2.5 px-3 font-bold text-emerald-700">
+                    {formatMoney(row.clientPaid, displayCurrency)}
+                  </td>
+                  <td className="py-2.5 px-3">{formatMoney(row.clientDebt, displayCurrency)}</td>
+                  <td className="py-2.5 px-3">
+                    {formatMoney(row.materialsClientRevenue, displayCurrency)}
+                  </td>
+                  {access.canViewProjectProfit && (
+                    <>
+                      <td className="py-2.5 px-3">
+                        {formatMoney(row.totalProjectCost, displayCurrency)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 font-bold ${
+                          row.grossProfit >= 0 ? 'text-emerald-800' : 'text-red-700'
+                        }`}
+                      >
+                        {formatMoney(row.grossProfit, displayCurrency)}
+                      </td>
+                      <td className="py-2.5 px-3">{row.marginPercent}%</td>
+                    </>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       ) : tab === 'transactions' ? (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <form
             onSubmit={handleCreateTx}
-            className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 space-y-4"
+            className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
           >
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Нова фінансова операція (оплата клієнта або витрата)
-            </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">Тип операції</span>
-                <select
-                  value={txType}
-                  onChange={(e) => {
-                    const next = e.target.value as FinanceTxType
-                    setTxType(next)
-                    if (next === 'overhead_expense') setTxCategory(OVERHEAD_CATEGORIES[0])
-                    else if (next === 'project_expense') setTxCategory('Доставка / субпідряд')
-                    else setTxCategory('Оплата по договору')
-                  }}
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  <option value="income">Дохід від клієнта (+)</option>
-                  <option value="project_expense">Витрата по об’єкту (-)</option>
-                  {access.canViewMarginsAndOverhead && (
-                    <option value="overhead_expense">Загальна витрата фірми (-)</option>
-                  )}
-                </select>
-              </label>
+              <select
+                value={txType}
+                onChange={(e) => setTxType(e.target.value as FinanceTxType)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="income">Дохід від клієнта (+)</option>
+                <option value="project_expense">Витрата по об’єкту (-)</option>
+                {access.canViewMarginsAndOverhead && (
+                  <option value="overhead_expense">Загальна витрата фірми (-)</option>
+                )}
+              </select>
 
-              {txType !== 'overhead_expense' ? (
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Об’єкт / Заявка</span>
-                  <select
-                    value={txProjectId}
-                    onChange={(e) => setTxProjectId(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    <option value="">— Без прив’язки —</option>
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Стаття витрат фірми</span>
-                  <select
-                    value={txCategory}
-                    onChange={(e) => setTxCategory(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {OVERHEAD_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+              {txType !== 'overhead_expense' && (
+                <select
+                  value={txProjectId}
+                  onChange={(e) => setTxProjectId(e.target.value)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
               )}
 
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">Сума *</span>
-                <div className="flex gap-1.5">
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    required
-                    value={txAmount}
-                    onChange={(e) => setTxAmount(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  />
-                  <select
-                    value={txCurrency}
-                    onChange={(e) => setTxCurrency(e.target.value as CurrencyCode)}
-                    className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm font-semibold"
-                  >
-                    <option value="EUR">EUR €</option>
-                    <option value="USD">USD $</option>
-                    <option value="UAH">UAH ₴</option>
-                  </select>
-                </div>
-              </label>
+              <select
+                value={txStage}
+                onChange={(e) => setTxStage(e.target.value as PaymentStage)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                {Object.entries(STAGE_LABELS).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
 
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">Дата</span>
+              <div className="flex gap-2">
                 <input
-                  type="date"
-                  value={txDate}
-                  onChange={(e) => setTxDate(e.target.value)}
+                  type="number"
+                  step="0.01"
+                  value={txAmount}
+                  onChange={(e) => setTxAmount(e.target.value)}
+                  placeholder="Сума"
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
-              </label>
+                <select
+                  value={txCurrency}
+                  onChange={(e) => setTxCurrency(e.target.value as CurrencyCode)}
+                  className="rounded-xl border border-slate-300 bg-white px-2 py-2 text-sm"
+                >
+                  <option value="EUR">EUR</option>
+                  <option value="USD">USD</option>
+                  <option value="UAH">UAH</option>
+                </select>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-              {txType === 'income' ? (
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Етап оплати</span>
-                  <select
-                    value={txStage}
-                    onChange={(e) => setTxStage(e.target.value as PaymentStage)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {(Object.keys(STAGE_LABELS) as PaymentStage[]).map((st) => (
-                      <option key={st} value={st}>
-                        {STAGE_LABELS[st]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Контрагент / Кому</span>
-                  <input
-                    type="text"
-                    value={txCounterparty}
-                    onChange={(e) => setTxCounterparty(e.target.value)}
-                    placeholder="Напр., Repsol / Орендодавець"
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  />
-                </label>
-              )}
-
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">Спосіб оплати</span>
-                <select
-                  value={txMethod}
-                  onChange={(e) => setTxMethod(e.target.value as PaymentMethod)}
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  <option value="bank">Банківський переказ / Рахунок</option>
-                  <option value="cash">Готівка</option>
-                  <option value="card">Картка</option>
-                </select>
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">Примітка</span>
-                <input
-                  type="text"
-                  value={txNotes}
-                  onChange={(e) => setTxNotes(e.target.value)}
-                  placeholder="Деталі платежу..."
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                />
-              </label>
-
+            <div className="flex flex-wrap gap-3 items-center">
+              <input
+                value={txCategory}
+                onChange={(e) => setTxCategory(e.target.value)}
+                placeholder="Категорія"
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+              <input
+                type="date"
+                value={txDate}
+                onChange={(e) => setTxDate(e.target.value)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+              <select
+                value={txMethod}
+                onChange={(e) => setTxMethod(e.target.value as PaymentMethod)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="bank">Банк</option>
+                <option value="cash">Готівка</option>
+                <option value="card">Картка</option>
+              </select>
+              <input
+                value={txCounterparty}
+                onChange={(e) => setTxCounterparty(e.target.value)}
+                placeholder="Контрагент"
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+              <input
+                value={txNotes}
+                onChange={(e) => setTxNotes(e.target.value)}
+                placeholder="Примітка"
+                className="flex-1 min-w-[180px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
               <button
                 type="submit"
                 disabled={savingTx}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
+                className="rounded-xl bg-slate-900 text-white px-4 py-2 text-sm font-medium disabled:opacity-50 cursor-pointer"
               >
-                {savingTx ? 'Збереження...' : '+ Записати операцію'}
+                {savingTx ? 'Збереження...' : 'Зберегти'}
               </button>
             </div>
           </form>
 
-          <div className="flex flex-wrap gap-2.5">
+          <div className="flex flex-wrap gap-2">
             <select
               value={filterType}
               onChange={(e) => setFilterType(e.target.value as 'all' | FinanceTxType)}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs sm:text-sm"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
             >
-              <option value="all">Усі типи операцій</option>
-              <option value="income">Лише доходи клієнтів</option>
-              <option value="project_expense">Лише витрати по об’єктах</option>
+              <option value="all">Усі типи</option>
+              <option value="income">Доходи</option>
+              <option value="project_expense">Витрати по об’єкту</option>
               {access.canViewMarginsAndOverhead && (
-                <option value="overhead_expense">Лише загальні витрати фірми</option>
+                <option value="overhead_expense">Витрати фірми</option>
               )}
             </select>
-
             <select
               value={filterProject}
               onChange={(e) => setFilterProject(e.target.value)}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs sm:text-sm"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
             >
               <option value="">Усі об’єкти</option>
               {projects.map((p) => (
@@ -871,215 +699,104 @@ export default function FinanceSection({
             </select>
           </div>
 
-          <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-            <table className="w-full text-left border-collapse text-xs sm:text-sm">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2.5 px-3 font-semibold">Дата</th>
-                  <th className="py-2.5 px-3 font-semibold">Тип / Етап</th>
-                  <th className="py-2.5 px-3 font-semibold">Об’єкт / Стаття</th>
-                  <th className="py-2.5 px-3 font-semibold">Сума</th>
-                  <th className="py-2.5 px-3 font-semibold">Примітка</th>
-                  <th className="py-2.5 px-3 font-semibold"></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleTransactions.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
-                      Фінансових записів поки немає.
-                    </td>
-                  </tr>
-                ) : (
-                  visibleTransactions.map((tx) => {
-                    const proj = tx.project_id ? projectMap.get(tx.project_id) : null
-                    return (
-                      <tr key={tx.id} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-3 text-xs text-slate-600">{tx.tx_date}</td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-md text-xs font-medium ${
-                              tx.tx_type === 'income'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {TX_TYPE_LABELS[tx.tx_type]}
-                          </span>
-                          {tx.tx_type === 'income' && (
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              {STAGE_LABELS[tx.payment_stage]}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-800">
-                          {proj ? proj.title : tx.category}
-                        </td>
-                        <td
-                          className={`py-2.5 px-3 font-bold ${
-                            tx.tx_type === 'income' ? 'text-emerald-700' : 'text-slate-900'
-                          }`}
-                        >
-                          {tx.tx_type === 'income' ? '+' : '-'}
-                          {formatMoney(tx.amount, tx.currency)}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-600">
-                          {tx.notes || tx.counterparty || '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          {access.canViewMarginsAndOverhead && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteTx(tx.id)}
-                              className="text-xs text-red-600 hover:underline cursor-pointer"
-                            >
-                              Видалити
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    )
-                  })
-                )}
-              </tbody>
-            </table>
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl">
+            {visibleTransactions.map((tx) => (
+              <div key={tx.id} className="p-3 flex items-center justify-between gap-3 text-sm">
+                <div>
+                  <div className="font-medium text-slate-900">
+                    {TX_TYPE_LABELS[tx.tx_type]} · {tx.category}
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    {tx.tx_date} · {tx.project_id ? projectMap.get(tx.project_id)?.title : 'Фірма'}
+                    {tx.notes ? ` · ${tx.notes}` : ''}
+                  </div>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="font-bold">
+                    {formatMoney(Number(tx.amount), tx.currency)}
+                  </span>
+                  {access.canDeleteRecords && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteTx(tx.id)}
+                      className="text-xs text-red-600 hover:underline cursor-pointer"
+                    >
+                      Видалити
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       ) : tab === 'budgets' ? (
-        <form
-          onSubmit={handleSaveBudget}
-          className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 space-y-4"
-        >
-          <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Кошторис / сума договору по об’єкту або швидкій заявці
+        <form onSubmit={handleSaveBudget} className="space-y-3 max-w-xl">
+          <select
+            value={budgetProjectId}
+            onChange={(e) => setBudgetProjectId(e.target.value)}
+            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title}
+              </option>
+            ))}
+          </select>
+          <div className="grid grid-cols-3 gap-2">
+            <input
+              value={contractAmount}
+              onChange={(e) => setContractAmount(e.target.value)}
+              placeholder="Договір"
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              value={estMaterials}
+              onChange={(e) => setEstMaterials(e.target.value)}
+              placeholder="Матеріали"
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              value={estLabor}
+              onChange={(e) => setEstLabor(e.target.value)}
+              placeholder="Робота"
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <label className="block space-y-1 lg:col-span-2">
-              <span className="text-xs font-medium text-slate-700">Об’єкт / Заявка *</span>
-              <select
-                value={budgetProjectId}
-                onChange={(e) => setBudgetProjectId(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Сума договору (клієнту)</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={contractAmount}
-                onChange={(e) => setContractAmount(e.target.value)}
-                placeholder="0.00"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Валюта кошторису</span>
-              <select
-                value={budgetCurrency}
-                onChange={(e) => setBudgetCurrency(e.target.value as CurrencyCode)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold"
-              >
-                <option value="EUR">EUR (€)</option>
-                <option value="USD">USD ($)</option>
-                <option value="UAH">UAH (₴)</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">План: матеріали</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={estMaterials}
-                onChange={(e) => setEstMaterials(e.target.value)}
-                placeholder="0.00"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">План: роботи</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={estLabor}
-                onChange={(e) => setEstLabor(e.target.value)}
-                placeholder="0.00"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
-            </label>
-
-            <button
-              type="submit"
-              disabled={savingBudget}
-              className="w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
-            >
-              {savingBudget ? 'Збереження...' : 'Зберегти кошторис'}
-            </button>
-          </div>
+          <input
+            value={budgetNotes}
+            onChange={(e) => setBudgetNotes(e.target.value)}
+            placeholder="Нотатки"
+            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+          />
+          <button
+            type="submit"
+            disabled={savingBudget}
+            className="rounded-xl bg-slate-900 text-white px-4 py-2 text-sm font-medium cursor-pointer"
+          >
+            {savingBudget ? 'Збереження...' : 'Зберегти кошторис'}
+          </button>
         </form>
       ) : (
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
-          <div className="text-sm font-bold text-slate-900">
-            Зведений звіт прибутків та збитків фірми (P&L у {displayCurrency})
-          </div>
-          <div className="divide-y divide-slate-100 text-xs sm:text-sm">
-            <div className="py-2 flex justify-between">
-              <span className="text-slate-600">Загальний дохід від клієнтів</span>
-              <span className="font-bold text-emerald-700">
-                +{formatMoney(companyTotals.totalIncome, displayCurrency)}
-              </span>
-            </div>
-            <div className="py-2 flex justify-between">
-              <span className="text-slate-600">Списані матеріали зі складу (закупівельна ціна)</span>
-              <span className="font-medium text-slate-900">
-                -{formatMoney(companyTotals.totalWarehouseCost, displayCurrency)}
-              </span>
-            </div>
-            <div className="py-2 flex justify-between">
-              <span className="text-slate-600">Зарплата команди по об’єктах (табель)</span>
-              <span className="font-medium text-slate-900">
-                -{formatMoney(companyTotals.totalLaborCost, displayCurrency)}
-              </span>
-            </div>
-            <div className="py-2 flex justify-between">
-              <span className="text-slate-600">Прямі витрати по об’єктах</span>
-              <span className="font-medium text-slate-900">
-                -{formatMoney(companyTotals.totalProjectExpense, displayCurrency)}
-              </span>
-            </div>
-            <div className="py-2 flex justify-between">
-              <span className="text-slate-600">Загальні витрати фірми (офіс, податки, пальне)</span>
-              <span className="font-medium text-slate-900">
-                -{formatMoney(companyTotals.totalOverhead, displayCurrency)}
-              </span>
-            </div>
-            <div className="py-3 flex justify-between text-base font-bold">
-              <span>Чистий прибуток компанії</span>
-              <span
-                className={
-                  companyTotals.netProfit >= 0 ? 'text-emerald-800' : 'text-red-700'
-                }
+        <div className="space-y-2 text-sm">
+          <div className="font-semibold text-slate-900">Витрати фірми (P&L)</div>
+          {OVERHEAD_CATEGORIES.map((cat) => {
+            const sum = transactions
+              .filter((t) => t.tx_type === 'overhead_expense' && t.category === cat)
+              .reduce(
+                (acc, t) =>
+                  acc + convertCurrency(Number(t.amount || 0), t.currency, displayCurrency),
+                0
+              )
+            return (
+              <div
+                key={cat}
+                className="flex justify-between rounded-xl border border-slate-200 px-3 py-2"
               >
-                {formatMoney(companyTotals.netProfit, displayCurrency)}
-              </span>
-            </div>
-          </div>
+                <span>{cat}</span>
+                <span className="font-semibold">{formatMoney(sum, displayCurrency)}</span>
+              </div>
+            )
+          })}
         </div>
       )}
     </div>

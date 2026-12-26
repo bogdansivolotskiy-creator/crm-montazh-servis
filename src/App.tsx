@@ -468,8 +468,8 @@ export default function App() {
                 userRoles={allRoles}
                 userName={userName}
                 effectivePermissions={effectivePermissions}
-                onDataChanged={loadCounts}
-              />
+            
+            />
             )}
 
             {activeModule === 'quick_requests' && canSeeQuickRequests && (
@@ -509,9 +509,8 @@ export default function App() {
               <WarehouseSection
                 currentUserId={session.user.id}
                 userRole={primaryRole}
-                userRoles={allRoles}
                 userName={userName}
-                effectivePermissions={effectivePermissions}
+               
               />
             )}
 
@@ -529,9 +528,8 @@ export default function App() {
               <DocumentsSection
                 currentUserId={session.user.id}
                 userRole={primaryRole}
-                userRoles={allRoles}
                 userName={userName}
-                effectivePermissions={effectivePermissions}
+               
               />
             )}
 
