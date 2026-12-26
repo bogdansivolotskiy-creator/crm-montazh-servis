@@ -8,6 +8,7 @@ import {
   fetchFinanceBundle,
   formatMoney,
   getFinanceAccess,
+  normalizeCurrency,
   upsertProjectBudget,
   type CurrencyCode,
   type FinanceTxRow,
@@ -24,6 +25,7 @@ interface FinanceSectionProps {
   userRole?: string
   userRoles?: string[]
   userName?: string
+  companyId?: string | null
   effectivePermissions?: RolePermissions | null
 }
 
@@ -55,6 +57,7 @@ export default function FinanceSection({
   userRole = 'technician',
   userRoles = [],
   userName = 'Користувач',
+  companyId = null,
   effectivePermissions,
 }: FinanceSectionProps) {
   const baseAccess = useMemo(() => getFinanceAccess(userRole), [userRole])
@@ -101,10 +104,12 @@ export default function FinanceSection({
   const [transactions, setTransactions] = useState<FinanceTxRow[]>([])
   const [projects, setProjects] = useState<Array<{ id: string; title: string; kind: string }>>([])
   const [autoCosts, setAutoCosts] = useState<Record<string, ProjectAutoCost>>({})
+  const [warnings, setWarnings] = useState<string[]>([])
 
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
+  const [deletingTxId, setDeletingTxId] = useState<string | null>(null)
 
   const [txType, setTxType] = useState<FinanceTxType>('income')
   const [txProjectId, setTxProjectId] = useState('')
@@ -137,11 +142,12 @@ export default function FinanceSection({
     setLoading(true)
     setErrorMsg(null)
     try {
-      const bundle = await fetchFinanceBundle(displayCurrency)
+      const bundle = await fetchFinanceBundle(displayCurrency, companyId)
       setBudgets(bundle.budgets)
       setTransactions(bundle.transactions)
       setProjects(bundle.projects)
       setAutoCosts(bundle.autoCosts)
+      setWarnings(bundle.warnings || [])
 
       const firstProj = bundle.projects[0]?.id || ''
       setTxProjectId((prev) => prev || firstProj)
@@ -151,7 +157,7 @@ export default function FinanceSection({
     } finally {
       setLoading(false)
     }
-  }, [access.canViewFinance, displayCurrency])
+  }, [access.canViewFinance, displayCurrency, companyId])
 
   useEffect(() => {
     void loadAll()
@@ -163,7 +169,7 @@ export default function FinanceSection({
       setContractAmount(String(existing.contract_amount || ''))
       setEstMaterials(String(existing.estimated_materials || ''))
       setEstLabor(String(existing.estimated_labor || ''))
-      setBudgetCurrency(existing.currency)
+      setBudgetCurrency(normalizeCurrency(existing.currency))
       setBudgetNotes(existing.notes || '')
     } else {
       setContractAmount('')
@@ -285,7 +291,11 @@ export default function FinanceSection({
 
   async function handleCreateTx(e: React.FormEvent) {
     e.preventDefault()
-    if (!Number(txAmount) || Number(txAmount) <= 0) return
+    const amountNum = Number(txAmount)
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      setErrorMsg('Вкажіть коректну суму більше 0')
+      return
+    }
     setErrorMsg(null)
     setStatusMsg(null)
 
@@ -306,11 +316,12 @@ export default function FinanceSection({
       const mergedNotes = [approvalTag, txNotes.trim()].filter(Boolean).join(' ')
 
       await createFinanceTransaction({
+        company_id: companyId,
         tx_type: txType,
         category: txCategory,
         payment_stage: txStage,
         project_id: txType === 'overhead_expense' ? null : txProjectId || null,
-        amount: Number(txAmount),
+        amount: amountNum,
         currency: txCurrency,
         tx_date: txDate,
         payment_method: txMethod,
@@ -344,6 +355,7 @@ export default function FinanceSection({
     try {
       await upsertProjectBudget({
         project_id: budgetProjectId,
+        company_id: companyId,
         contract_amount: Number(contractAmount) || 0,
         estimated_materials: Number(estMaterials) || 0,
         estimated_labor: Number(estLabor) || 0,
@@ -370,12 +382,15 @@ export default function FinanceSection({
       )
       return
     }
+    setDeletingTxId(id)
     try {
       await deleteFinanceTransaction(id)
       setStatusMsg('Запис видалено')
       await loadAll()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Помилка видалення')
+    } finally {
+      setDeletingTxId(null)
     }
   }
 
@@ -495,6 +510,15 @@ export default function FinanceSection({
           </div>
         )}
       </div>
+
+      {warnings.length > 0 && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-1">
+          <div className="font-semibold">Попередження по авто-розрахунках:</div>
+          {warnings.map((w, i) => (
+            <div key={i}>• {w}</div>
+          ))}
+        </div>
+      )}
 
       {errorMsg && (
         <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs sm:text-sm">
@@ -718,10 +742,11 @@ export default function FinanceSection({
                   {access.canDeleteRecords && (
                     <button
                       type="button"
+                      disabled={deletingTxId === tx.id}
                       onClick={() => void handleDeleteTx(tx.id)}
-                      className="text-xs text-red-600 hover:underline cursor-pointer"
+                      className="text-xs text-red-600 hover:underline disabled:opacity-50 cursor-pointer"
                     >
-                      Видалити
+                      {deletingTxId === tx.id ? 'Видалення...' : 'Видалити'}
                     </button>
                   )}
                 </div>
@@ -771,7 +796,7 @@ export default function FinanceSection({
           <button
             type="submit"
             disabled={savingBudget}
-            className="rounded-xl bg-slate-900 text-white px-4 py-2 text-sm font-medium cursor-pointer"
+            className="rounded-xl bg-slate-900 text-white px-4 py-2 text-sm font-medium disabled:opacity-50 cursor-pointer"
           >
             {savingBudget ? 'Збереження...' : 'Зберегти кошторис'}
           </button>

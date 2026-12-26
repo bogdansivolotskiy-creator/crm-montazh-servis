@@ -25,6 +25,7 @@ interface WarehouseSectionProps {
   currentUserId?: string
   userRole?: string
   userName?: string
+  companyId?: string | null
 }
 
 interface SimpleProfile {
@@ -59,8 +60,9 @@ const MOVEMENT_LABELS: Record<WarehouseMovementRow['movement_type'], string> = {
 
 export default function WarehouseSection({
   currentUserId,
-  userRole = 'worker',
+  userRole = 'technician',
   userName = 'Користувач',
+  companyId = null,
 }: WarehouseSectionProps) {
   const [tab, setTab] = useState<'stock' | 'moves' | 'invoice' | 'tools' | 'access'>('stock')
 
@@ -123,31 +125,43 @@ export default function WarehouseSection({
   const [toolRespId, setToolRespId] = useState(currentUserId || '')
   const [toolCond, setToolCond] = useState<ToolCondition>('ok')
   const [toolMoveNote, setToolMoveNote] = useState('')
+  const [savingToolMove, setSavingToolMove] = useState(false)
 
   const myRule = useMemo(
     () => rules.find((r) => r.user_id === currentUserId) || null,
     [rules, currentUserId]
   )
-  const access = useMemo(
-    () => getEffectiveAccess(userRole, myRule),
-    [userRole, myRule]
-  )
+  const access = useMemo(() => getEffectiveAccess(userRole, myRule), [userRole, myRule])
 
   const loadAll = useCallback(async () => {
     setLoading(true)
     setErrorMsg(null)
     try {
+      let profQuery = supabase.from('profiles').select('id, full_name, role').order('full_name')
+      let vehQuery = supabase.from('vehicles').select('id, name, license_plate').order('name')
+      let projQuery = supabase
+        .from('projects')
+        .select('id, title, name')
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false })
+
+      if (companyId) {
+        profQuery = profQuery.eq('company_id', companyId)
+        vehQuery = vehQuery.eq('company_id', companyId)
+        projQuery = projQuery.eq('company_id', companyId)
+      }
+
       const [wData, accessRules, profRes, vehRes, projRes] = await Promise.all([
-        fetchWarehouseData(),
-        fetchWarehouseAccessRules(),
-        supabase.from('profiles').select('id, full_name, role').order('full_name'),
-        supabase.from('vehicles').select('id, name, license_plate').order('name'),
-        supabase
-          .from('projects')
-          .select('id, title, name')
-          .is('deleted_at', null)
-          .order('created_at', { ascending: false }),
+        fetchWarehouseData(companyId),
+        fetchWarehouseAccessRules(companyId),
+        profQuery,
+        vehQuery,
+        projQuery,
       ])
+
+      if (profRes.error) throw new Error(profRes.error.message)
+      if (vehRes.error) throw new Error(vehRes.error.message)
+      if (projRes.error) throw new Error(projRes.error.message)
 
       setItems(wData.items)
       setStock(wData.stock)
@@ -158,7 +172,7 @@ export default function WarehouseSection({
       const profs: SimpleProfile[] = (profRes.data || []).map((p) => ({
         id: String(p.id),
         full_name: String(p.full_name || 'Працівник'),
-        role: String(p.role || 'worker'),
+        role: String(p.role || 'technician'),
       }))
       setProfiles(profs)
 
@@ -192,10 +206,10 @@ export default function WarehouseSection({
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [companyId])
 
   useEffect(() => {
-    loadAll()
+    void loadAll()
   }, [loadAll])
 
   const itemMap = useMemo(() => {
@@ -282,6 +296,7 @@ export default function WarehouseSection({
     setSavingMove(true)
     try {
       await moveOrWriteOffMaterial({
+        companyId,
         movementType: moveType,
         itemId: moveItemId,
         quantity: Number(moveQty),
@@ -328,10 +343,11 @@ export default function WarehouseSection({
     try {
       let photoUrl: string | null = null
       if (invoiceFile) {
-        photoUrl = await uploadInvoiceOrToolPhoto(invoiceFile, 'invoices')
+        photoUrl = await uploadInvoiceOrToolPhoto(invoiceFile, 'invoices', companyId)
       }
 
       await receiveInvoiceLines({
+        companyId,
         lines: invoiceLines,
         targetLocationType: targetLoc,
         targetVehicleId: targetLoc === 'vehicle' ? targetVehId : null,
@@ -369,10 +385,11 @@ export default function WarehouseSection({
     try {
       let photoUrl: string | null = null
       if (newToolPhoto) {
-        photoUrl = await uploadInvoiceOrToolPhoto(newToolPhoto, 'tools')
+        photoUrl = await uploadInvoiceOrToolPhoto(newToolPhoto, 'tools', companyId)
       }
       const resp = profiles.find((p) => p.id === newToolRespId)
       await createToolUnit({
+        company_id: companyId,
         name: newToolName,
         serial_code: newToolSerial,
         location_type: newToolLoc,
@@ -402,9 +419,11 @@ export default function WarehouseSection({
     if (!tool) return
     setErrorMsg(null)
     setStatusMsg(null)
+    setSavingToolMove(true)
     try {
       const resp = profiles.find((p) => p.id === toolRespId)
       await moveToolUnit({
+        companyId,
         toolId: tool.id,
         toolName: tool.name,
         fromLocationType: tool.location_type,
@@ -425,12 +444,17 @@ export default function WarehouseSection({
       await loadAll()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Помилка переміщення інструменту')
+    } finally {
+      setSavingToolMove(false)
     }
   }
 
   async function handleRuleChange(userId: string, patch: Partial<WarehouseAccessRule>) {
+    setErrorMsg(null)
+    setStatusMsg(null)
     const existing = rules.find((r) => r.user_id === userId) || {
       user_id: userId,
+      company_id: companyId,
       can_view_warehouse: true,
       can_view_main: false,
       can_view_vehicles: true,
@@ -438,13 +462,17 @@ export default function WarehouseSection({
       can_manage_purchases: false,
       price_visibility: 'none' as PriceVisibility,
     }
-    const next: WarehouseAccessRule = { ...existing, ...patch }
-    setRules((prev) => {
-      const has = prev.some((r) => r.user_id === userId)
-      return has ? prev.map((r) => (r.user_id === userId ? next : r)) : [...prev, next]
-    })
-    await upsertWarehouseAccessRule(next)
-    setStatusMsg('Права доступу та видимості цін оновлено')
+    const next: WarehouseAccessRule = { ...existing, ...patch, company_id: companyId }
+    try {
+      await upsertWarehouseAccessRule(next)
+      setRules((prev) => {
+        const has = prev.some((r) => r.user_id === userId)
+        return has ? prev.map((r) => (r.user_id === userId ? next : r)) : [...prev, next]
+      })
+      setStatusMsg('Права доступу та видимості цін оновлено')
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Помилка збереження прав доступу')
+    }
   }
 
   if (!loading && !access.canViewWarehouse) {
@@ -459,9 +487,7 @@ export default function WarehouseSection({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">
-            Склад · Головний · Авто · Об’єкт
-          </h2>
+          <h2 className="text-lg font-bold text-slate-900">Склад · Головний · Авто · Об’єкт</h2>
           <p className="text-xs text-slate-500">
             Матеріали та інструмент по 3 рівнях, прихід по фактурі та розмежування цін за ролями
           </p>
@@ -472,9 +498,9 @@ export default function WarehouseSection({
             [
               ['stock', 'Залишки (3 рівні)'],
               ['moves', 'Рух і списання'],
-              ...(access.canManagePurchases ? [['invoice', 'Прихід / Фактура']] as const : []),
+              ...(access.canManagePurchases ? ([['invoice', 'Прихід / Фактура']] as const) : []),
               ['tools', `Інструмент (${visibleTools.length})`],
-              ...(access.canManageAccess ? [['access', 'Доступи й ціни']] as const : []),
+              ...(access.canManageAccess ? ([['access', 'Доступи й ціни']] as const) : []),
             ] as const
           ).map(([key, label]) => (
             <button
@@ -625,9 +651,7 @@ export default function WarehouseSection({
                         </td>
                         <td className="py-2.5 px-3">
                           <span
-                            className={`font-bold ${
-                              isLow ? 'text-red-700' : 'text-slate-900'
-                            }`}
+                            className={`font-bold ${isLow ? 'text-red-700' : 'text-slate-900'}`}
                           >
                             {Number(row.quantity)} {it?.unit || 'шт'}
                           </span>
@@ -803,12 +827,13 @@ export default function WarehouseSection({
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
               </label>
+
               <button
                 type="submit"
-                disabled={savingMove}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
+                disabled={savingMove || !moveItemId}
+                className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
-                {savingMove ? 'Збереження...' : 'Провести операцію'}
+                {savingMove ? 'Проведення...' : 'Провести операцію'}
               </button>
             </div>
           </form>
@@ -817,44 +842,49 @@ export default function WarehouseSection({
             <table className="w-full text-left border-collapse text-xs sm:text-sm">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2.5 px-3 font-semibold">Операція</th>
-                  <th className="py-2.5 px-3 font-semibold">Позиція / К-сть</th>
+                  <th className="py-2.5 px-3 font-semibold">Дата</th>
+                  <th className="py-2.5 px-3 font-semibold">Тип</th>
+                  <th className="py-2.5 px-3 font-semibold">Позиція</th>
+                  <th className="py-2.5 px-3 font-semibold">К-сть</th>
                   <th className="py-2.5 px-3 font-semibold">Звідки → Куди</th>
-                  <th className="py-2.5 px-3 font-semibold">Фактура / Хто</th>
+                  <th className="py-2.5 px-3 font-semibold">Хто / Примітка</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {movements.map((m) => {
-                  const it = m.item_id ? itemMap.get(m.item_id) : null
-                  return (
-                    <tr key={m.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-3 font-medium text-slate-900">
-                        {MOVEMENT_LABELS[m.movement_type]}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <b>{it?.name || m.notes || 'Позиція'}</b> · {Number(m.quantity)}{' '}
-                        {it?.unit || 'шт'}
-                      </td>
-                      <td className="py-2.5 px-3 text-xs text-slate-700">
-                        {formatLocation(m.from_location_type, m.from_vehicle_id, m.from_project_id)} →{' '}
-                        {formatLocation(m.to_location_type, m.to_vehicle_id, m.to_project_id)}
-                      </td>
-                      <td className="py-2.5 px-3 text-xs text-slate-600">
-                        {m.invoice_photo_url ? (
-                          <a
-                            href={m.invoice_photo_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-blue-600 underline mr-2"
-                          >
-                            Фактура {m.invoice_number || ''}
-                          </a>
-                        ) : null}
-                        {m.actor_name || '—'}
-                      </td>
-                    </tr>
-                  )
-                })}
+                {movements.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                      Рухів по складу ще немає.
+                    </td>
+                  </tr>
+                ) : (
+                  movements.map((m) => {
+                    const it = m.item_id ? itemMap.get(m.item_id) : null
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-3 whitespace-nowrap text-xs text-slate-500">
+                          {new Date(m.created_at).toLocaleString('uk-UA')}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap font-medium">
+                          {MOVEMENT_LABELS[m.movement_type] || m.movement_type}
+                        </td>
+                        <td className="py-2.5 px-3">{it?.name || m.notes || 'Інструмент'}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap font-semibold">
+                          {Number(m.quantity)} {it?.unit || 'шт'}
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-700">
+                          {formatLocation(m.from_location_type, m.from_vehicle_id, m.from_project_id)}
+                          {' → '}
+                          {formatLocation(m.to_location_type, m.to_vehicle_id, m.to_project_id)}
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-600">
+                          <div>{m.actor_name || '—'}</div>
+                          {m.notes && <div className="text-slate-400">{m.notes}</div>}
+                        </td>
+                      </tr>
+                    )
+                  })
+                )}
               </tbody>
             </table>
           </div>
@@ -865,50 +895,45 @@ export default function WarehouseSection({
           className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 space-y-4"
         >
           <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Прихід товару по фактурі (фото/PDF фактури + позиції закупівлі)
+            Оприбуткування фактури / закупівлі
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Постачальник</span>
-              <input
-                type="text"
-                value={supplierName}
-                onChange={(e) => setSupplierName(e.target.value)}
-                placeholder="Напр., Leroy Merlin / Obramat"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
-            </label>
-
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700">Номер фактури</span>
               <input
                 type="text"
                 value={invoiceNumber}
                 onChange={(e) => setInvoiceNumber(e.target.value)}
-                placeholder="Напр., F2026-00142"
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               />
             </label>
-
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Куди зарахувати</span>
+              <span className="text-xs font-medium text-slate-700">Постачальник</span>
+              <input
+                type="text"
+                value={supplierName}
+                onChange={(e) => setSupplierName(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700">Куди оприбуткувати</span>
               <select
                 value={targetLoc}
                 onChange={(e) => setTargetLoc(e.target.value as WarehouseLocationType)}
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               >
-                <option value="main">Головний склад</option>
-                <option value="vehicle">Склад в авто</option>
-                <option value="project">Склад на об’єкті</option>
+                {access.canViewMain && <option value="main">Головний склад</option>}
+                {access.canViewVehicles && <option value="vehicle">Склад в авто</option>}
+                {access.canViewProjects && <option value="project">Склад на об’єкті</option>}
               </select>
             </label>
-
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Фото або PDF фактури</span>
+              <span className="text-xs font-medium text-slate-700">Фото / PDF фактури</span>
               <input
                 type="file"
-                accept="image/*,application/pdf"
+                accept=".pdf,.jpg,.jpeg,.png,.webp"
                 onChange={(e) => setInvoiceFile(e.target.files?.[0] || null)}
                 className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
               />
@@ -916,84 +941,78 @@ export default function WarehouseSection({
           </div>
 
           {targetLoc === 'vehicle' && (
-            <label className="block max-w-sm space-y-1">
-              <span className="text-xs font-medium text-slate-700">Авто</span>
-              <select
-                value={targetVehId}
-                onChange={(e) => setTargetVehId(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              >
-                {vehicles.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name} ({v.license_plate})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <select
+              value={targetVehId}
+              onChange={(e) => setTargetVehId(e.target.value)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              {vehicles.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name} ({v.license_plate})
+                </option>
+              ))}
+            </select>
           )}
-
           {targetLoc === 'project' && (
-            <label className="block max-w-sm space-y-1">
-              <span className="text-xs font-medium text-slate-700">Об’єкт</span>
-              <select
-                value={targetProjId}
-                onChange={(e) => setTargetProjId(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.title}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <select
+              value={targetProjId}
+              onChange={(e) => setTargetProjId(e.target.value)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title}
+                </option>
+              ))}
+            </select>
           )}
 
-          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-800">
-                Позиції фактури (додаються в номенклатуру та залишки)
-              </span>
+              <span className="text-xs font-bold text-slate-800">Позиції фактури</span>
               <button
                 type="button"
                 onClick={addInvoiceLine}
-                className="px-3 py-1 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50 cursor-pointer"
+                className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-medium hover:bg-slate-50 cursor-pointer"
               >
                 + Додати рядок
               </button>
             </div>
 
             {invoiceLines.map((line, idx) => (
-              <div
-                key={idx}
-                className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center border-t border-slate-100 pt-2"
-              >
+              <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                 <input
                   type="text"
                   required
                   value={line.name}
                   onChange={(e) => updateInvoiceLine(idx, { name: e.target.value })}
-                  placeholder="Назва матеріалу *"
+                  placeholder="Назва *"
                   className="sm:col-span-4 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                />
+                <input
+                  type="text"
+                  value={line.sku || ''}
+                  onChange={(e) => updateInvoiceLine(idx, { sku: e.target.value })}
+                  placeholder="SKU"
+                  className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                 />
                 <input
                   type="text"
                   value={line.unit}
                   onChange={(e) => updateInvoiceLine(idx, { unit: e.target.value })}
-                  placeholder="Од. (шт, м)"
-                  className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  placeholder="Од."
+                  className="sm:col-span-1 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
                 />
                 <input
                   type="number"
                   min="0.001"
                   step="any"
-                  required
                   value={line.quantity}
                   onChange={(e) =>
                     updateInvoiceLine(idx, { quantity: Number(e.target.value) || 0 })
                   }
                   placeholder="К-сть"
-                  className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  className="sm:col-span-1 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
                 />
                 <input
                   type="number"
@@ -1001,23 +1020,19 @@ export default function WarehouseSection({
                   step="0.01"
                   value={line.unit_purchase_price}
                   onChange={(e) =>
-                    updateInvoiceLine(idx, {
-                      unit_purchase_price: Number(e.target.value) || 0,
-                    })
+                    updateInvoiceLine(idx, { unit_purchase_price: Number(e.target.value) || 0 })
                   }
-                  placeholder="Закуп. ціна"
-                  className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  placeholder="Закуп"
+                  className="sm:col-span-2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
                 />
-                <div className="sm:col-span-2 flex items-center justify-end gap-1">
+                <div className="sm:col-span-2 flex items-center gap-1">
                   <input
                     type="number"
                     min="0"
                     step="0.01"
-                    value={line.unit_client_price ?? 0}
+                    value={line.unit_client_price || 0}
                     onChange={(e) =>
-                      updateInvoiceLine(idx, {
-                        unit_client_price: Number(e.target.value) || 0,
-                      })
+                      updateInvoiceLine(idx, { unit_client_price: Number(e.target.value) || 0 })
                     }
                     placeholder="Клієнт"
                     className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
@@ -1037,19 +1052,21 @@ export default function WarehouseSection({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
-            <input
-              type="text"
-              value={invoiceNotes}
-              onChange={(e) => setInvoiceNotes(e.target.value)}
-              placeholder="Примітка до фактури..."
-              className="md:col-span-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-            />
+            <label className="block space-y-1 md:col-span-2">
+              <span className="text-xs font-medium text-slate-700">Примітка</span>
+              <input
+                type="text"
+                value={invoiceNotes}
+                onChange={(e) => setInvoiceNotes(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+            </label>
             <button
               type="submit"
               disabled={savingInvoice}
-              className="w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
+              className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
             >
-              {savingInvoice ? 'Збереження...' : '+ Оприбуткувати фактуру'}
+              {savingInvoice ? 'Оприбуткування...' : 'Оприбуткувати фактуру'}
             </button>
           </div>
         </form>
@@ -1061,7 +1078,7 @@ export default function WarehouseSection({
               className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
             >
               <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Додати одиницю інструменту
+                Додати інструмент
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
@@ -1069,14 +1086,14 @@ export default function WarehouseSection({
                   required
                   value={newToolName}
                   onChange={(e) => setNewToolName(e.target.value)}
-                  placeholder="Назва (напр., Перфоратор Bosch) *"
+                  placeholder="Назва інструменту *"
                   className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
                 <input
                   type="text"
                   value={newToolSerial}
                   onChange={(e) => setNewToolSerial(e.target.value)}
-                  placeholder="Серійний / інв. номер"
+                  placeholder="Серійний / інвентарний №"
                   className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
                 <select
@@ -1088,68 +1105,70 @@ export default function WarehouseSection({
                   {access.canViewVehicles && <option value="vehicle">Склад в авто</option>}
                   {access.canViewProjects && <option value="project">Склад на об’єкті</option>}
                 </select>
-                {newToolLoc === 'vehicle' && (
-                  <select
-                    value={newToolVehId}
-                    onChange={(e) => setNewToolVehId(e.target.value)}
-                    className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {vehicles.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} ({v.license_plate})
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {newToolLoc === 'project' && (
-                  <select
-                    value={newToolProjId}
-                    onChange={(e) => setNewToolProjId(e.target.value)}
-                    className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.title}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                <select
+                  value={newToolCond}
+                  onChange={(e) => setNewToolCond(e.target.value as ToolCondition)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {Object.entries(CONDITION_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {newToolLoc === 'vehicle' && (
+                <select
+                  value={newToolVehId}
+                  onChange={(e) => setNewToolVehId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {vehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.license_plate})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {newToolLoc === 'project' && (
+                <select
+                  value={newToolProjId}
+                  onChange={(e) => setNewToolProjId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <select
                   value={newToolRespId}
                   onChange={(e) => setNewToolRespId(e.target.value)}
                   className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 >
-                  <option value="">— Відповідальний —</option>
+                  <option value="">Відповідальний (не вказано)</option>
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.full_name}
                     </option>
                   ))}
                 </select>
-                <select
-                  value={newToolCond}
-                  onChange={(e) => setNewToolCond(e.target.value as ToolCondition)}
-                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  {(Object.keys(CONDITION_LABELS) as ToolCondition[]).map((c) => (
-                    <option key={c} value={c}>
-                      {CONDITION_LABELS[c]}
-                    </option>
-                  ))}
-                </select>
+                <input
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp"
+                  onChange={(e) => setNewToolPhoto(e.target.files?.[0] || null)}
+                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                />
               </div>
-              <input
-                type="file"
-                accept="image/*"
-                onChange={(e) => setNewToolPhoto(e.target.files?.[0] || null)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-              />
               <button
                 type="submit"
                 disabled={savingTool}
-                className="w-full px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium cursor-pointer"
+                className="w-full rounded-xl bg-slate-900 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
-                {savingTool ? 'Збереження...' : '+ Додати інструмент'}
+                {savingTool ? 'Збереження...' : 'Додати інструмент'}
               </button>
             </form>
 
@@ -1158,20 +1177,20 @@ export default function WarehouseSection({
               className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
             >
               <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Передати / перемістити інструмент
+                Перемістити / змінити стан інструменту
               </div>
+              <select
+                value={selectedToolId}
+                onChange={(e) => setSelectedToolId(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                {tools.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} {t.serial_code ? `(${t.serial_code})` : ''}
+                  </option>
+                ))}
+              </select>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <select
-                  value={selectedToolId}
-                  onChange={(e) => setSelectedToolId(e.target.value)}
-                  className="sm:col-span-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  {visibleTools.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} {t.serial_code ? `(${t.serial_code})` : ''}
-                    </option>
-                  ))}
-                </select>
                 <select
                   value={toolToLoc}
                   onChange={(e) => setToolToLoc(e.target.value as WarehouseLocationType)}
@@ -1181,68 +1200,71 @@ export default function WarehouseSection({
                   {access.canViewVehicles && <option value="vehicle">Склад в авто</option>}
                   {access.canViewProjects && <option value="project">Склад на об’єкті</option>}
                 </select>
-                {toolToLoc === 'vehicle' && (
-                  <select
-                    value={toolToVehId}
-                    onChange={(e) => setToolToVehId(e.target.value)}
-                    className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {vehicles.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} ({v.license_plate})
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {toolToLoc === 'project' && (
-                  <select
-                    value={toolToProjId}
-                    onChange={(e) => setToolToProjId(e.target.value)}
-                    className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.title}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                <select
+                  value={toolCond}
+                  onChange={(e) => setToolCond(e.target.value as ToolCondition)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {Object.entries(CONDITION_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {toolToLoc === 'vehicle' && (
+                <select
+                  value={toolToVehId}
+                  onChange={(e) => setToolToVehId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {vehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.license_plate})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {toolToLoc === 'project' && (
+                <select
+                  value={toolToProjId}
+                  onChange={(e) => setToolToProjId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <select
                   value={toolRespId}
                   onChange={(e) => setToolRespId(e.target.value)}
                   className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 >
-                  <option value="">— Відповідальний —</option>
+                  <option value="">Відповідальний</option>
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.full_name}
                     </option>
                   ))}
                 </select>
-                <select
-                  value={toolCond}
-                  onChange={(e) => setToolCond(e.target.value as ToolCondition)}
+                <input
+                  type="text"
+                  value={toolMoveNote}
+                  onChange={(e) => setToolMoveNote(e.target.value)}
+                  placeholder="Примітка"
                   className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  {(Object.keys(CONDITION_LABELS) as ToolCondition[]).map((c) => (
-                    <option key={c} value={c}>
-                      {CONDITION_LABELS[c]}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
-              <input
-                type="text"
-                value={toolMoveNote}
-                onChange={(e) => setToolMoveNote(e.target.value)}
-                placeholder="Примітка передачі..."
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
               <button
                 type="submit"
-                className="w-full px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium cursor-pointer"
+                disabled={savingToolMove || !selectedToolId}
+                className="w-full rounded-xl bg-slate-900 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
-                Перемістити інструмент
+                {savingToolMove ? 'Переміщення...' : 'Оновити інструмент'}
               </button>
             </form>
           </div>
@@ -1252,136 +1274,128 @@ export default function WarehouseSection({
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
                   <th className="py-2.5 px-3 font-semibold">Інструмент</th>
-                  <th className="py-2.5 px-3 font-semibold">Де знаходиться</th>
+                  <th className="py-2.5 px-3 font-semibold">Локація</th>
                   <th className="py-2.5 px-3 font-semibold">Відповідальний</th>
-                  <th className="py-2.5 px-3 font-semibold">Стан / Фото</th>
+                  <th className="py-2.5 px-3 font-semibold">Стан</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleTools.map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-3">
-                      <div className="font-semibold text-slate-900">{t.name}</div>
-                      {t.serial_code && (
-                        <div className="text-xs text-slate-500">№ {t.serial_code}</div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs text-slate-700">
-                      {formatLocation(t.location_type, t.vehicle_id, t.project_id)}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs text-slate-800">
-                      {t.responsible_name || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs">
-                      <span className="font-medium text-slate-800">
-                        {CONDITION_LABELS[t.condition_status]}
-                      </span>
-                      {t.photo_url && (
-                        <a
-                          href={t.photo_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="ml-2 text-blue-600 underline"
-                        >
-                          Фото
-                        </a>
-                      )}
+                {visibleTools.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-8 text-center text-slate-500">
+                      Інструменту в обліку немає.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  visibleTools.map((t) => (
+                    <tr key={t.id} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        {t.name} {t.serial_code ? `· ${t.serial_code}` : ''}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-slate-700">
+                        {formatLocation(t.location_type, t.vehicle_id, t.project_id)}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-slate-700">
+                        {t.responsible_name || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs">
+                        {CONDITION_LABELS[t.condition_status] || t.condition_status}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
         </div>
-      ) : (
+      ) : tab === 'access' && access.canManageAccess ? (
         <div className="overflow-x-auto border border-slate-200 rounded-2xl">
           <table className="w-full text-left border-collapse text-xs sm:text-sm">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th className="py-2.5 px-3 font-semibold">Працівник / Роль</th>
-                <th className="py-2.5 px-3 font-semibold">Бачить склад</th>
-                <th className="py-2.5 px-3 font-semibold">Головний склад</th>
-                <th className="py-2.5 px-3 font-semibold">Склад в авто</th>
-                <th className="py-2.5 px-3 font-semibold">Склад на об’єкті</th>
-                <th className="py-2.5 px-3 font-semibold">Закупівлі</th>
-                <th className="py-2.5 px-3 font-semibold">Видимість цін</th>
+                <th className="py-2.5 px-3 font-semibold">Працівник</th>
+                <th className="py-2.5 px-3 font-semibold">Склад</th>
+                <th className="py-2.5 px-3 font-semibold">Головний</th>
+                <th className="py-2.5 px-3 font-semibold">Авто</th>
+                <th className="py-2.5 px-3 font-semibold">Об’єкти</th>
+                <th className="py-2.5 px-3 font-semibold">Закупки</th>
+                <th className="py-2.5 px-3 font-semibold">Ціни</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {profiles.map((p) => {
-                const r = rules.find((x) => x.user_id === p.id)
-                const eff = getEffectiveAccess(p.role, r)
-                const isOwnerRow = p.role === 'owner'
+                const r = rules.find((x) => x.user_id === p.id) || {
+                  user_id: p.id,
+                  can_view_warehouse: true,
+                  can_view_main: false,
+                  can_view_vehicles: true,
+                  can_view_projects: true,
+                  can_manage_purchases: false,
+                  price_visibility: 'none' as PriceVisibility,
+                }
                 return (
-                  <tr key={p.id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-3">
-                      <div className="font-semibold text-slate-900">{p.full_name}</div>
-                      <div className="text-xs text-slate-500">{p.role}</div>
+                  <tr key={p.id}>
+                    <td className="py-2.5 px-3 font-medium text-slate-900">
+                      {p.full_name} <span className="text-xs text-slate-400">({p.role})</span>
                     </td>
                     <td className="py-2.5 px-3">
                       <input
                         type="checkbox"
-                        disabled={isOwnerRow}
-                        checked={eff.canViewWarehouse}
+                        checked={r.can_view_warehouse}
                         onChange={(e) =>
-                          handleRuleChange(p.id, { can_view_warehouse: e.target.checked })
+                          void handleRuleChange(p.id, { can_view_warehouse: e.target.checked })
                         }
                       />
                     </td>
                     <td className="py-2.5 px-3">
                       <input
                         type="checkbox"
-                        disabled={isOwnerRow}
-                        checked={eff.canViewMain}
+                        checked={r.can_view_main}
                         onChange={(e) =>
-                          handleRuleChange(p.id, { can_view_main: e.target.checked })
+                          void handleRuleChange(p.id, { can_view_main: e.target.checked })
                         }
                       />
                     </td>
                     <td className="py-2.5 px-3">
                       <input
                         type="checkbox"
-                        disabled={isOwnerRow}
-                        checked={eff.canViewVehicles}
+                        checked={r.can_view_vehicles}
                         onChange={(e) =>
-                          handleRuleChange(p.id, { can_view_vehicles: e.target.checked })
+                          void handleRuleChange(p.id, { can_view_vehicles: e.target.checked })
                         }
                       />
                     </td>
                     <td className="py-2.5 px-3">
                       <input
                         type="checkbox"
-                        disabled={isOwnerRow}
-                        checked={eff.canViewProjects}
+                        checked={r.can_view_projects}
                         onChange={(e) =>
-                          handleRuleChange(p.id, { can_view_projects: e.target.checked })
+                          void handleRuleChange(p.id, { can_view_projects: e.target.checked })
                         }
                       />
                     </td>
                     <td className="py-2.5 px-3">
                       <input
                         type="checkbox"
-                        disabled={isOwnerRow}
-                        checked={eff.canManagePurchases}
+                        checked={r.can_manage_purchases}
                         onChange={(e) =>
-                          handleRuleChange(p.id, { can_manage_purchases: e.target.checked })
+                          void handleRuleChange(p.id, { can_manage_purchases: e.target.checked })
                         }
                       />
                     </td>
                     <td className="py-2.5 px-3">
                       <select
-                        disabled={isOwnerRow}
-                        value={eff.priceVisibility}
+                        value={r.price_visibility}
                         onChange={(e) =>
-                          handleRuleChange(p.id, {
+                          void handleRuleChange(p.id, {
                             price_visibility: e.target.value as PriceVisibility,
                           })
                         }
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
                       >
-                        <option value="none">Без цін (лише к-сть)</option>
-                        <option value="client_only">Лише клієнтська ціна</option>
-                        <option value="all">Усі ціни + закупка зі знижкою</option>
+                        <option value="none">Без цін</option>
+                        <option value="client_only">Клієнтські</option>
+                        <option value="all">Усі (з закупом)</option>
                       </select>
                     </td>
                   </tr>
@@ -1390,7 +1404,7 @@ export default function WarehouseSection({
             </tbody>
           </table>
         </div>
-      )}
+      ) : null}
     </div>
   )
 }

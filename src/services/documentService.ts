@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase'
+import type { RolePermissions } from '../constants/roles'
 import type { CurrencyCode } from './financeService'
 
 export type DocLocaleFormat = 'UA' | 'ES'
@@ -22,6 +23,7 @@ export interface PartyDetails {
 
 export interface CrmDocumentRow {
   id: string
+  company_id?: string | null
   doc_number: string
   doc_type: DocType
   locale_format: DocLocaleFormat
@@ -52,8 +54,13 @@ export interface DocumentAccess {
   canDelete: boolean
 }
 
-export function getDocumentAccess(role?: string): DocumentAccess {
-  if (role === 'owner') {
+export function getDocumentAccess(
+  role?: string,
+  effectivePermissions?: RolePermissions | null
+): DocumentAccess {
+  const normalizedRole = role || 'technician'
+
+  if (normalizedRole === 'owner') {
     return {
       canViewDocuments: true,
       canCreateAndEdit: true,
@@ -61,19 +68,35 @@ export function getDocumentAccess(role?: string): DocumentAccess {
       canDelete: true,
     }
   }
-  if (role === 'manager') {
-    return {
-      canViewDocuments: true,
-      canCreateAndEdit: true,
-      canViewMoney: true,
-      canDelete: false,
-    }
-  }
+
+   const perms = effectivePermissions as Record<string, boolean | undefined> | null | undefined
+
+  const canCreateAndEdit =
+    perms?.can_edit_projects ??
+    perms?.can_manage_projects ??
+    perms?.can_edit_documents ??
+    [
+      'director',
+      'project_manager',
+      'sales_manager',
+      'accountant',
+      'finance_manager',
+    ].includes(normalizedRole)
+
+
+  const canViewMoney =
+    effectivePermissions?.can_view_finances ??
+    ['director', 'accountant', 'finance_manager', 'sales_manager'].includes(normalizedRole)
+
+  const canDelete =
+    (effectivePermissions?.can_delete_records ?? false) &&
+    !(effectivePermissions?.requires_owner_finance_approval ?? false)
+
   return {
     canViewDocuments: true,
-    canCreateAndEdit: false,
-    canViewMoney: false,
-    canDelete: false,
+    canCreateAndEdit,
+    canViewMoney,
+    canDelete,
   }
 }
 
@@ -126,8 +149,10 @@ export const LOCALE_TEMPLATES: Record<
     },
     defaultTerms: {
       act: 'El Cliente declara haber recibido los trabajos y materiales detallados en el presente Parte de Trabajo en perfecto estado de funcionamiento y conformidad.',
-      estimate: 'Validez del presupuesto: 15 días naturales. Forma de pago: 50% a la aceptación del presupuesto y 50% a la finalización de los trabajos.',
-      contract: 'El Contratista se compromete a ejecutar los trabajos descritos según normativa vigente en España, con garantía legal sobre la instalación realizada.',
+      estimate:
+        'Validez del presupuesto: 15 días naturales. Forma de pago: 50% a la aceptación del presupuesto y 50% a la finalización de los trabajos.',
+      contract:
+        'El Contratista se compromete a ejecutar los trabajos descritos según normativa vigente en España, con garantía legal sobre la instalación realizada.',
       report: 'Resumen técnico de materiales instalados y trabajos ejecutados en la obra indicada.',
     },
     printLabels: {
@@ -169,8 +194,10 @@ export const LOCALE_TEMPLATES: Record<
     },
     defaultTerms: {
       act: 'Вищеперелічені роботи виконані повністю і в строк. Замовник претензій по об’єму, якості та строкам виконання робіт не має.',
-      estimate: 'Кошторис дійсний протягом 14 календарних днів. Передоплата на матеріали — 50%, остаточний розрахунок — по факту підписання Акта.',
-      contract: 'Виконавець зобов’язується виконати монтажні/сервісні роботи відповідно до технічних норм, а Замовник — прийняти та оплатити їх на умовах цього Договору.',
+      estimate:
+        'Кошторис дійсний протягом 14 календарних днів. Передоплата на матеріали — 50%, остаточний розрахунок — по факту підписання Акта.',
+      contract:
+        'Виконавець зобов’язується виконати монтажні/сервісні роботи відповідно до технічних норм, а Замовник — прийняти та оплатити їх на умовах цього Договору.',
       report: 'Зведений перелік використаних матеріалів та виконаних етапів робіт по об’єкту.',
     },
     printLabels: {
@@ -194,27 +221,36 @@ export const LOCALE_TEMPLATES: Record<
   },
 }
 
-export async function fetchDocumentsBundle(): Promise<{
+export async function fetchDocumentsBundle(companyId?: string | null): Promise<{
   documents: CrmDocumentRow[]
   projects: Array<{ id: string; title: string; kind: string; client_id?: string | null }>
   clients: Array<{ id: string; name: string; phone: string; address: string; tax_id: string }>
 }> {
-  const [docsRes, projRes, clientsRes] = await Promise.all([
-    supabase
-      .from('crm_documents')
-      .select('*')
-      .order('doc_date', { ascending: false })
-      .order('created_at', { ascending: false }),
-    supabase
-      .from('projects')
-      .select('id, title, kind, client_id')
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false }),
-    supabase.from('clients').select('*').order('created_at', { ascending: false }),
-  ])
+  let docsQuery = supabase
+    .from('crm_documents')
+    .select('*')
+    .order('doc_date', { ascending: false })
+    .order('created_at', { ascending: false })
+
+  let projQuery = supabase
+    .from('projects')
+    .select('id, title, kind, client_id')
+    .is('deleted_at', null)
+    .order('created_at', { ascending: false })
+
+  let clientsQuery = supabase.from('clients').select('*').order('created_at', { ascending: false })
+
+  if (companyId) {
+    docsQuery = docsQuery.eq('company_id', companyId)
+    projQuery = projQuery.eq('company_id', companyId)
+    clientsQuery = clientsQuery.eq('company_id', companyId)
+  }
+
+  const [docsRes, projRes, clientsRes] = await Promise.all([docsQuery, projQuery, clientsQuery])
 
   if (docsRes.error) throw new Error(docsRes.error.message)
   if (projRes.error) throw new Error(projRes.error.message)
+  if (clientsRes.error) throw new Error(clientsRes.error.message)
 
   const projects = (projRes.data || []).map((p) => ({
     id: String(p.id),
@@ -246,11 +282,12 @@ export async function fetchProjectMaterialsForDoc(projectId: string): Promise<Do
       .from('warehouse_movements')
       .select('item_id, quantity, unit_client_price')
       .eq('movement_type', 'write_off')
-      .or(`from_project_id.eq.${projectId},to_project_id.eq.${projectId}`),
+      .eq('from_project_id', projectId),
     supabase.from('warehouse_items').select('id, name, unit, client_price'),
   ])
 
-  if (movRes.error || !movRes.data) return []
+  if (movRes.error) throw new Error(movRes.error.message)
+  if (itemsRes.error) throw new Error(itemsRes.error.message)
 
   const itemMap = new Map<string, { name: string; unit: string; client_price: number }>()
   for (const it of itemsRes.data || []) {
@@ -262,7 +299,7 @@ export async function fetchProjectMaterialsForDoc(projectId: string): Promise<Do
   }
 
   const aggregated = new Map<string, DocumentLineItem>()
-  for (const m of movRes.data) {
+  for (const m of movRes.data || []) {
     const id = String(m.item_id || '')
     const info = itemMap.get(id)
     if (!info) continue
@@ -284,18 +321,30 @@ export async function fetchProjectMaterialsForDoc(projectId: string): Promise<Do
   return Array.from(aggregated.values())
 }
 
-export async function uploadDocumentFile(file: File): Promise<string> {
+export async function uploadDocumentFile(
+  file: File,
+  companyId?: string | null
+): Promise<{ path: string; url: string }> {
   const ext = file.name.split('.').pop()?.toLowerCase() || 'pdf'
-  const path = `files/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`
+  const prefix = companyId ? `${companyId}/` : ''
+  const path = `${prefix}files/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`
+
   const { error } = await supabase.storage
     .from('crm-documents')
     .upload(path, file, { upsert: false })
   if (error) throw new Error(`Помилка завантаження файлу: ${error.message}`)
+
+  const signed = await supabase.storage.from('crm-documents').createSignedUrl(path, 60 * 60)
+  if (!signed.error && signed.data?.signedUrl) {
+    return { path, url: signed.data.signedUrl }
+  }
+
   const { data } = supabase.storage.from('crm-documents').getPublicUrl(path)
-  return data.publicUrl
+  return { path, url: data.publicUrl }
 }
 
 export async function createCrmDocument(input: {
+  company_id?: string | null
   doc_number: string
   doc_type: DocType
   locale_format: DocLocaleFormat
@@ -324,31 +373,34 @@ export async function createCrmDocument(input: {
   const vatAmount = Number(((subtotal * vatRate) / 100).toFixed(2))
   const totalAmount = Number((subtotal + vatAmount).toFixed(2))
 
+  const payload: Record<string, unknown> = {
+    doc_number: input.doc_number.trim(),
+    doc_type: input.doc_type,
+    locale_format: input.locale_format,
+    status: input.status,
+    project_id: input.project_id || null,
+    client_id: input.client_id || null,
+    title: input.title.trim(),
+    doc_date: input.doc_date,
+    currency: input.currency,
+    vat_rate: vatRate,
+    subtotal_amount: subtotal,
+    vat_amount: vatAmount,
+    total_amount: totalAmount,
+    company_details: input.company_details,
+    client_details: input.client_details,
+    line_items: input.line_items,
+    terms_text: input.terms_text?.trim() || null,
+    file_url: input.file_url || null,
+    file_name: input.file_name || null,
+    created_by: input.created_by || null,
+    created_by_name: input.created_by_name || null,
+  }
+  if (input.company_id) payload.company_id = input.company_id
+
   const { data, error } = await supabase
     .from('crm_documents')
-    .insert({
-      doc_number: input.doc_number.trim(),
-      doc_type: input.doc_type,
-      locale_format: input.locale_format,
-      status: input.status,
-      project_id: input.project_id || null,
-      client_id: input.client_id || null,
-      title: input.title.trim(),
-      doc_date: input.doc_date,
-      currency: input.currency,
-      vat_rate: vatRate,
-      subtotal_amount: subtotal,
-      vat_amount: vatAmount,
-      total_amount: totalAmount,
-      company_details: input.company_details,
-      client_details: input.client_details,
-      line_items: input.line_items,
-      terms_text: input.terms_text?.trim() || null,
-      file_url: input.file_url || null,
-      file_name: input.file_name || null,
-      created_by: input.created_by || null,
-      created_by_name: input.created_by_name || null,
-    })
+    .insert(payload)
     .select('*')
     .single()
 

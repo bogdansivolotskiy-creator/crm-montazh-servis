@@ -19,6 +19,7 @@ export interface ClientOption {
 
 export interface LargeProjectRow {
   id: string
+  company_id?: string | null
   title: string
   client_id?: string | null
   client_name?: string | null
@@ -115,6 +116,7 @@ export const TASK_PRIORITY_META: Record<TaskPriority, { label: string; badge: st
 export async function syncTaskToCalendarEvent(input: {
   taskId: string
   projectId: string
+  companyId?: string | null
   title: string
   description?: string | null
   dueDate?: string | null
@@ -124,15 +126,25 @@ export async function syncTaskToCalendarEvent(input: {
   status: TaskStatus
 }): Promise<void> {
   if (!input.dueDate) {
-    await supabase.from('calendar_events').delete().eq('source_task_id', input.taskId)
+    const { error: delErr } = await supabase
+      .from('calendar_events')
+      .delete()
+      .eq('source_task_id', input.taskId)
+    if (delErr) {
+      throw new Error(delErr.message || 'Не вдалося видалити подію з календаря')
+    }
     return
   }
 
-  const { data: proj } = await supabase
+  const { data: proj, error: projErr } = await supabase
     .from('projects')
-    .select('title, client_name, client_phone, address, geolocation')
+    .select('company_id, title, client_name, client_phone, address, geolocation')
     .eq('id', input.projectId)
     .maybeSingle()
+
+  if (projErr) {
+    throw new Error(projErr.message || 'Не вдалося отримати дані об’єкта для календаря')
+  }
 
   const geo = String(proj?.geolocation || proj?.address || '').trim() || null
   const calStatus = input.status === 'done' ? 'done' : 'scheduled'
@@ -142,6 +154,7 @@ export async function syncTaskToCalendarEvent(input: {
   ].filter(Boolean)
 
   const payload = {
+    company_id: input.companyId ?? proj?.company_id ?? null,
     source_task_id: input.taskId,
     title: input.title.trim(),
     event_type: 'other',
@@ -165,30 +178,43 @@ export async function syncTaskToCalendarEvent(input: {
   }
 }
 
-export async function fetchLargeProjectsList(): Promise<{
+export async function fetchLargeProjectsList(companyId?: string | null): Promise<{
   projects: LargeProjectRow[]
   teamMembers: Array<{ id: string; full_name: string; role: string }>
   clients: ClientOption[]
 }> {
-  const [projRes, profRes, cliRes] = await Promise.all([
-    supabase
-      .from('projects')
-      .select('*')
-      .eq('kind', 'large_project')
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false }),
-    supabase
-      .from('profiles')
-      .select('id, full_name, role')
-      .order('full_name', { ascending: true }),
-    supabase.from('clients').select('*').order('created_at', { ascending: false }),
-  ])
+  let projQuery = supabase
+    .from('projects')
+    .select('*')
+    .eq('kind', 'large_project')
+    .is('deleted_at', null)
+    .order('created_at', { ascending: false })
+
+  let profQuery = supabase
+    .from('profiles')
+    .select('id, full_name, role')
+    .order('full_name', { ascending: true })
+
+  let cliQuery = supabase
+    .from('clients')
+    .select('id, name, phone, address')
+    .order('created_at', { ascending: false })
+
+  if (companyId) {
+    projQuery = projQuery.eq('company_id', companyId)
+    profQuery = profQuery.eq('company_id', companyId)
+    cliQuery = cliQuery.eq('company_id', companyId)
+  }
+
+  const [projRes, profRes, cliRes] = await Promise.all([projQuery, profQuery, cliQuery])
 
   if (projRes.error) throw new Error(projRes.error.message)
+  if (profRes.error) throw new Error(profRes.error.message)
+  if (cliRes.error) throw new Error(cliRes.error.message)
 
   const clients: ClientOption[] = (cliRes.data || []).map((c: Record<string, unknown>) => ({
     id: String(c.id),
-    name: String(c.name || c.full_name || c.title || 'Клієнт'),
+    name: String(c.name || 'Клієнт'),
     phone: (c.phone as string | null) ?? null,
     address: (c.address as string | null) ?? null,
   }))
@@ -198,13 +224,14 @@ export async function fetchLargeProjectsList(): Promise<{
     teamMembers: (profRes.data || []).map((p) => ({
       id: String(p.id),
       full_name: String(p.full_name || 'Працівник'),
-      role: String(p.role || 'worker'),
+      role: p.role === 'worker' ? 'technician' : String(p.role || 'technician'),
     })),
     clients,
   }
 }
 
 export async function createLargeProject(input: {
+  company_id?: string | null
   title: string
   client_id?: string | null
   client_name?: string
@@ -224,6 +251,7 @@ export async function createLargeProject(input: {
     const { data: createdClient, error: cliErr } = await supabase
       .from('clients')
       .insert({
+        company_id: input.company_id ?? null,
         name: cleanClientName,
         phone: cleanPhone,
         address: cleanAddress,
@@ -231,12 +259,16 @@ export async function createLargeProject(input: {
       .select('id')
       .single()
 
-    if (!cliErr && createdClient?.id) {
+    if (cliErr) {
+      throw new Error(cliErr.message || 'Не вдалося створити клієнта для об’єкта')
+    }
+    if (createdClient?.id) {
       resolvedClientId = String(createdClient.id)
     }
   }
 
   const payload: Record<string, unknown> = {
+    company_id: input.company_id ?? null,
     kind: 'large_project',
     title: input.title.trim(),
     client_id: resolvedClientId,
@@ -513,7 +545,14 @@ export async function updateTaskStatus(input: {
 }
 
 export async function deleteProjectTask(taskId: string): Promise<void> {
-  await supabase.from('calendar_events').delete().eq('source_task_id', taskId)
+  const { error: calErr } = await supabase
+    .from('calendar_events')
+    .delete()
+    .eq('source_task_id', taskId)
+  if (calErr) {
+    throw new Error(calErr.message || 'Не вдалося видалити пов’язану подію календаря')
+  }
+
   const { error } = await supabase.from('project_tasks').delete().eq('id', taskId)
   if (error) throw new Error(error.message)
 }

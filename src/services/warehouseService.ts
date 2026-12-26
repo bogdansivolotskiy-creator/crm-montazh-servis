@@ -8,6 +8,7 @@ export type ToolCondition = 'ok' | 'in_repair' | 'written_off'
 
 export interface WarehouseAccessRule {
   user_id: string
+  company_id?: string | null
   can_view_warehouse: boolean
   can_view_main: boolean
   can_view_vehicles: boolean
@@ -18,6 +19,7 @@ export interface WarehouseAccessRule {
 
 export interface WarehouseItem {
   id: string
+  company_id?: string | null
   sku: string | null
   name: string
   category: string
@@ -31,6 +33,7 @@ export interface WarehouseItem {
 
 export interface WarehouseStockRow {
   id: string
+  company_id?: string | null
   item_id: string
   location_type: WarehouseLocationType
   vehicle_id: string | null
@@ -40,6 +43,7 @@ export interface WarehouseStockRow {
 
 export interface WarehouseToolRow {
   id: string
+  company_id?: string | null
   item_id: string | null
   name: string
   serial_code: string | null
@@ -64,6 +68,7 @@ export interface ParsedInvoiceLine {
 
 export interface WarehouseMovementRow {
   id: string
+  company_id?: string | null
   movement_type: MovementType
   item_id: string | null
   tool_id: string | null
@@ -98,7 +103,9 @@ export function getEffectiveAccess(
   canManageAccess: boolean
   priceVisibility: PriceVisibility
 } {
-  if (role === 'owner') {
+  const normalizedRole = role || 'technician'
+
+  if (normalizedRole === 'owner') {
     return {
       canViewWarehouse: true,
       canViewMain: true,
@@ -112,17 +119,17 @@ export function getEffectiveAccess(
 
   if (rule) {
     return {
-      canViewWarehouse: rule.can_view_warehouse,
-      canViewMain: rule.can_view_main,
+      canViewWarehouse: Boolean(rule.can_view_warehouse),
+      canViewMain: Boolean(rule.can_view_main),
       canViewVehicles: rule.can_view_vehicles ?? true,
       canViewProjects: rule.can_view_projects ?? true,
-      canManagePurchases: rule.can_manage_purchases,
-      canManageAccess: role === 'manager',
-      priceVisibility: rule.price_visibility,
+      canManagePurchases: Boolean(rule.can_manage_purchases),
+      canManageAccess: normalizedRole === 'manager' || normalizedRole === 'director',
+      priceVisibility: rule.price_visibility || 'none',
     }
   }
 
-  if (role === 'manager') {
+  if (normalizedRole === 'manager' || normalizedRole === 'director') {
     return {
       canViewWarehouse: true,
       canViewMain: true,
@@ -145,38 +152,61 @@ export function getEffectiveAccess(
   }
 }
 
-export async function fetchWarehouseAccessRules(): Promise<WarehouseAccessRule[]> {
-  const { data, error } = await supabase
+export async function fetchWarehouseAccessRules(
+  companyId?: string | null
+): Promise<WarehouseAccessRule[]> {
+  let query = supabase
     .from('warehouse_access_rules')
     .select(
       'user_id, can_view_warehouse, can_view_main, can_view_vehicles, can_view_projects, can_manage_purchases, price_visibility'
     )
+  if (companyId) query = query.eq('company_id', companyId)
+
+  const { data, error } = await query
   if (error) throw new Error(error.message)
   return (data || []) as WarehouseAccessRule[]
 }
 
 export async function upsertWarehouseAccessRule(rule: WarehouseAccessRule): Promise<void> {
+  const payload: Record<string, unknown> = {
+    ...rule,
+    updated_at: new Date().toISOString(),
+  }
+  if (!rule.company_id) delete payload.company_id
+
   const { error } = await supabase
     .from('warehouse_access_rules')
-    .upsert({ ...rule, updated_at: new Date().toISOString() }, { onConflict: 'user_id' })
+    .upsert(payload, { onConflict: 'user_id' })
   if (error) throw new Error(error.message)
 }
 
-export async function fetchWarehouseData(): Promise<{
+export async function fetchWarehouseData(companyId?: string | null): Promise<{
   items: WarehouseItem[]
   stock: WarehouseStockRow[]
   tools: WarehouseToolRow[]
   movements: WarehouseMovementRow[]
 }> {
+  let itemsQuery = supabase.from('warehouse_items').select('*').order('name')
+  let stockQuery = supabase.from('warehouse_stock').select('*')
+  let toolsQuery = supabase.from('warehouse_tools').select('*').order('name')
+  let movQuery = supabase
+    .from('warehouse_movements')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(100)
+
+  if (companyId) {
+    itemsQuery = itemsQuery.eq('company_id', companyId)
+    stockQuery = stockQuery.eq('company_id', companyId)
+    toolsQuery = toolsQuery.eq('company_id', companyId)
+    movQuery = movQuery.eq('company_id', companyId)
+  }
+
   const [itemsRes, stockRes, toolsRes, movRes] = await Promise.all([
-    supabase.from('warehouse_items').select('*').order('name'),
-    supabase.from('warehouse_stock').select('*'),
-    supabase.from('warehouse_tools').select('*').order('name'),
-    supabase
-      .from('warehouse_movements')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(100),
+    itemsQuery,
+    stockQuery,
+    toolsQuery,
+    movQuery,
   ])
 
   if (itemsRes.error) throw new Error(itemsRes.error.message)
@@ -194,14 +224,22 @@ export async function fetchWarehouseData(): Promise<{
 
 export async function uploadInvoiceOrToolPhoto(
   file: File,
-  folder: 'invoices' | 'tools'
+  folder: 'invoices' | 'tools',
+  companyId?: string | null
 ): Promise<string> {
   const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg'
-  const path = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`
+  const prefix = companyId ? `${companyId}/` : ''
+  const path = `${prefix}${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`
   const { error } = await supabase.storage
     .from('warehouse-invoices')
     .upload(path, file, { upsert: false })
   if (error) throw new Error(`Помилка завантаження файлу: ${error.message}`)
+
+  const signed = await supabase.storage.from('warehouse-invoices').createSignedUrl(path, 60 * 60)
+  if (!signed.error && signed.data?.signedUrl) {
+    return signed.data.signedUrl
+  }
+
   const { data } = supabase.storage.from('warehouse-invoices').getPublicUrl(path)
   return data.publicUrl
 }
@@ -211,6 +249,7 @@ async function adjustStockQuantity(params: {
   locationType: WarehouseLocationType
   vehicleId?: string | null
   projectId?: string | null
+  companyId?: string | null
   delta: number
   allowNegative?: boolean
 }): Promise<void> {
@@ -219,6 +258,7 @@ async function adjustStockQuantity(params: {
     locationType,
     vehicleId = null,
     projectId = null,
+    companyId = null,
     delta,
     allowNegative = false,
   } = params
@@ -231,15 +271,20 @@ async function adjustStockQuantity(params: {
 
   if (locationType === 'vehicle') {
     if (!vehicleId) throw new Error('Не вказано авто для локації «Склад в авто»')
-    query = query.eq('vehicle_id', vehicleId)
+    query = query.eq('vehicle_id', vehicleId).is('project_id', null)
   } else if (locationType === 'project') {
     if (!projectId) throw new Error('Не вказано об’єкт для локації «Склад на об’єкті»')
-    query = query.eq('project_id', projectId)
+    query = query.eq('project_id', projectId).is('vehicle_id', null)
+  } else {
+    query = query.is('vehicle_id', null).is('project_id', null)
   }
 
-  const { data: existing, error: selErr } = await query.maybeSingle()
+  if (companyId) query = query.eq('company_id', companyId)
+
+  const { data: rows, error: selErr } = await query
   if (selErr) throw new Error(selErr.message)
 
+  const existing = rows?.[0]
   const currentQty = Number(existing?.quantity || 0)
   const nextQty = Number((currentQty + delta).toFixed(3))
 
@@ -256,19 +301,23 @@ async function adjustStockQuantity(params: {
       .eq('id', existing.id)
     if (updErr) throw new Error(updErr.message)
   } else {
-    const { error: insErr } = await supabase.from('warehouse_stock').insert({
+    const payload: Record<string, unknown> = {
       item_id: itemId,
       location_type: locationType,
       vehicle_id: locationType === 'vehicle' ? vehicleId : null,
       project_id: locationType === 'project' ? projectId : null,
       quantity: nextQty,
-    })
+    }
+    if (companyId) payload.company_id = companyId
+
+    const { error: insErr } = await supabase.from('warehouse_stock').insert(payload)
     if (insErr) throw new Error(insErr.message)
   }
 }
 
 export async function createOrUpdateCatalogItem(input: {
   id?: string
+  company_id?: string | null
   sku?: string | null
   name: string
   category: string
@@ -279,7 +328,7 @@ export async function createOrUpdateCatalogItem(input: {
   min_stock: number
   notes?: string | null
 }): Promise<WarehouseItem> {
-  const payload = {
+  const payload: Record<string, unknown> = {
     sku: input.sku?.trim() || null,
     name: input.name.trim(),
     category: input.category.trim() || 'general',
@@ -290,6 +339,7 @@ export async function createOrUpdateCatalogItem(input: {
     min_stock: Number(input.min_stock) || 0,
     notes: input.notes?.trim() || null,
   }
+  if (input.company_id) payload.company_id = input.company_id
 
   if (input.id) {
     const { data, error } = await supabase
@@ -312,6 +362,7 @@ export async function createOrUpdateCatalogItem(input: {
 }
 
 export async function receiveInvoiceLines(params: {
+  companyId?: string | null
   lines: ParsedInvoiceLine[]
   targetLocationType: WarehouseLocationType
   targetVehicleId?: string | null
@@ -324,6 +375,7 @@ export async function receiveInvoiceLines(params: {
   notes?: string
 }): Promise<void> {
   const {
+    companyId = null,
     lines,
     targetLocationType,
     targetVehicleId = null,
@@ -341,9 +393,13 @@ export async function receiveInvoiceLines(params: {
     throw new Error('Додайте хоча б одну позицію з кількістю більше 0')
   }
 
-  const { data: existingItems } = await supabase
+  let itemsQuery = supabase
     .from('warehouse_items')
     .select('id, name, sku, purchase_price, client_price')
+  if (companyId) itemsQuery = itemsQuery.eq('company_id', companyId)
+
+  const { data: existingItems, error: itemsErr } = await itemsQuery
+  if (itemsErr) throw new Error(itemsErr.message)
 
   for (const line of validLines) {
     const cleanName = line.name.trim()
@@ -363,6 +419,7 @@ export async function receiveInvoiceLines(params: {
 
     if (!itemId) {
       const created = await createOrUpdateCatalogItem({
+        company_id: companyId,
         sku: line.sku || null,
         name: cleanName,
         category: 'фактура',
@@ -374,10 +431,11 @@ export async function receiveInvoiceLines(params: {
       })
       itemId = created.id
     } else if (unitPurchase > 0) {
-      await supabase
+      const { error: updItemErr } = await supabase
         .from('warehouse_items')
         .update({ purchase_price: unitPurchase })
         .eq('id', itemId)
+      if (updItemErr) throw new Error(updItemErr.message)
     }
 
     await adjustStockQuantity({
@@ -385,11 +443,12 @@ export async function receiveInvoiceLines(params: {
       locationType: targetLocationType,
       vehicleId: targetVehicleId,
       projectId: targetProjectId,
+      companyId,
       delta: Number(line.quantity),
-      allowNegative: true,
+      allowNegative: false,
     })
 
-    const { error: movErr } = await supabase.from('warehouse_movements').insert({
+    const movPayload: Record<string, unknown> = {
       movement_type: 'purchase',
       item_id: itemId,
       quantity: Number(line.quantity),
@@ -405,12 +464,16 @@ export async function receiveInvoiceLines(params: {
       actor_user_id: actorUserId,
       actor_name: actorName,
       notes: notes.trim() || null,
-    })
+    }
+    if (companyId) movPayload.company_id = companyId
+
+    const { error: movErr } = await supabase.from('warehouse_movements').insert(movPayload)
     if (movErr) throw new Error(movErr.message)
   }
 }
 
 export async function moveOrWriteOffMaterial(params: {
+  companyId?: string | null
   movementType: 'transfer' | 'write_off' | 'return'
   itemId: string
   quantity: number
@@ -434,6 +497,7 @@ export async function moveOrWriteOffMaterial(params: {
     locationType: params.fromLocationType,
     vehicleId: params.fromVehicleId || null,
     projectId: params.fromProjectId || null,
+    companyId: params.companyId || null,
     delta: -qty,
   })
 
@@ -443,15 +507,29 @@ export async function moveOrWriteOffMaterial(params: {
       locationType: params.toLocationType,
       vehicleId: params.toVehicleId || null,
       projectId: params.toProjectId || null,
+      companyId: params.companyId || null,
       delta: qty,
-      allowNegative: true,
+      allowNegative: false,
     })
   }
 
-  const { error } = await supabase.from('warehouse_movements').insert({
+  let unitClientPrice: number | null = null
+  if (params.movementType === 'write_off') {
+    const { data: itemRow } = await supabase
+      .from('warehouse_items')
+      .select('client_price')
+      .eq('id', params.itemId)
+      .maybeSingle()
+    if (itemRow?.client_price !== undefined && itemRow?.client_price !== null) {
+      unitClientPrice = Number(itemRow.client_price)
+    }
+  }
+
+  const payload: Record<string, unknown> = {
     movement_type: params.movementType,
     item_id: params.itemId,
     quantity: qty,
+    unit_client_price: unitClientPrice,
     from_location_type: params.fromLocationType,
     from_vehicle_id: params.fromLocationType === 'vehicle' ? params.fromVehicleId || null : null,
     from_project_id: params.fromLocationType === 'project' ? params.fromProjectId || null : null,
@@ -467,12 +545,15 @@ export async function moveOrWriteOffMaterial(params: {
     actor_user_id: params.actorUserId || null,
     actor_name: params.actorName || null,
     notes: params.notes?.trim() || null,
-  })
+  }
+  if (params.companyId) payload.company_id = params.companyId
 
+  const { error } = await supabase.from('warehouse_movements').insert(payload)
   if (error) throw new Error(error.message)
 }
 
 export async function createToolUnit(input: {
+  company_id?: string | null
   item_id?: string | null
   name: string
   serial_code?: string | null
@@ -485,7 +566,7 @@ export async function createToolUnit(input: {
   photo_url?: string | null
   notes?: string | null
 }): Promise<void> {
-  const { error } = await supabase.from('warehouse_tools').insert({
+  const payload: Record<string, unknown> = {
     item_id: input.item_id || null,
     name: input.name.trim(),
     serial_code: input.serial_code?.trim() || null,
@@ -497,11 +578,15 @@ export async function createToolUnit(input: {
     condition_status: input.condition_status,
     photo_url: input.photo_url || null,
     notes: input.notes?.trim() || null,
-  })
+  }
+  if (input.company_id) payload.company_id = input.company_id
+
+  const { error } = await supabase.from('warehouse_tools').insert(payload)
   if (error) throw new Error(error.message)
 }
 
 export async function moveToolUnit(params: {
+  companyId?: string | null
   toolId: string
   toolName: string
   fromLocationType: WarehouseLocationType
@@ -532,7 +617,7 @@ export async function moveToolUnit(params: {
 
   if (updErr) throw new Error(updErr.message)
 
-  await supabase.from('warehouse_movements').insert({
+  const payload: Record<string, unknown> = {
     movement_type: 'transfer',
     tool_id: params.toolId,
     quantity: 1,
@@ -545,5 +630,9 @@ export async function moveToolUnit(params: {
     actor_user_id: params.actorUserId || null,
     actor_name: params.actorName || null,
     notes: params.notes?.trim() || `Інструмент: ${params.toolName}`,
-  })
+  }
+  if (params.companyId) payload.company_id = params.companyId
+
+  const { error: movErr } = await supabase.from('warehouse_movements').insert(payload)
+  if (movErr) throw new Error(movErr.message)
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { RolePermissions } from '../constants/roles'
 import {
   LOCALE_TEMPLATES,
   createCrmDocument,
@@ -21,6 +22,8 @@ interface DocumentsSectionProps {
   currentUserId?: string
   userRole?: string
   userName?: string
+  companyId?: string | null
+  effectivePermissions?: RolePermissions | null
 }
 
 const STATUS_META: Record<DocStatus, { label: string; badge: string }> = {
@@ -28,6 +31,15 @@ const STATUS_META: Record<DocStatus, { label: string; badge: string }> = {
   sent: { label: 'Відправлено клієнту', badge: 'bg-blue-100 text-blue-800' },
   signed: { label: 'Підписано', badge: 'bg-emerald-100 text-emerald-800' },
   paid: { label: 'Оплачено / Закрито', badge: 'bg-purple-100 text-purple-800' },
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
 }
 
 function generateDocNumber(locale: DocLocaleFormat, docType: DocType): string {
@@ -42,10 +54,29 @@ function generateDocNumber(locale: DocLocaleFormat, docType: DocType): string {
 
 export default function DocumentsSection({
   currentUserId,
-  userRole = 'worker',
+  userRole = 'technician',
   userName = 'Користувач',
+  companyId = null,
+  effectivePermissions,
 }: DocumentsSectionProps) {
-  const access = useMemo(() => getDocumentAccess(userRole), [userRole])
+  const access = useMemo(() => {
+    const base = getDocumentAccess(userRole)
+    const docLevel = effectivePermissions?.documents
+    const canView = docLevel ? docLevel !== 'none' : true
+    const canCreateAndEdit =
+      docLevel === 'full' || docLevel === 'own' ? true : base.canCreateAndEdit
+    const canDelete =
+      effectivePermissions?.can_delete_records !== undefined
+        ? Boolean(effectivePermissions.can_delete_records) && base.canDelete
+        : base.canDelete
+
+    return {
+      ...base,
+      canView,
+      canCreateAndEdit,
+      canDelete,
+    }
+  }, [userRole, effectivePermissions])
 
   const [tab, setTab] = useState<'list' | 'builder' | 'upload'>('list')
   const [documents, setDocuments] = useState<CrmDocumentRow[]>([])
@@ -101,7 +132,7 @@ export default function DocumentsSection({
     setLoading(true)
     setErrorMsg(null)
     try {
-      const bundle = await fetchDocumentsBundle()
+      const bundle = await fetchDocumentsBundle(companyId)
       setDocuments(bundle.documents)
       setProjects(bundle.projects)
       setClients(bundle.clients)
@@ -114,14 +145,15 @@ export default function DocumentsSection({
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [companyId])
 
   useEffect(() => {
-    loadAll()
+    void loadAll()
   }, [loadAll])
 
   function switchLocaleFormat(nextLocale: DocLocaleFormat) {
     const tpl = LOCALE_TEMPLATES[nextLocale]
+    const defaultUnit = nextLocale === 'ES' ? 'ud' : 'шт'
     setLocaleFormat(nextLocale)
     setCurrency(tpl.defaultCurrency)
     setVatRate(tpl.defaultVat)
@@ -131,10 +163,13 @@ export default function DocumentsSection({
       setTermsText(tpl.defaultTerms[docType])
     }
     setLineItems((prev) =>
-      prev.map((l) => ({
-        ...l,
-        unit: nextLocale === 'ES' ? 'ud' : 'шт',
-      }))
+      prev.map((l) => {
+        const u = l.unit.trim()
+        return {
+          ...l,
+          unit: !u || u === 'ud' || u === 'шт' ? defaultUnit : l.unit,
+        }
+      })
     )
   }
 
@@ -162,16 +197,22 @@ export default function DocumentsSection({
 
   async function handlePullProjectMaterials() {
     if (!projectId) return
-    const pulled = await fetchProjectMaterialsForDoc(projectId)
-    if (pulled.length === 0) {
-      setStatusMsg('По цьому об’єкту ще немає списаних матеріалів зі складу')
-      return
+    setErrorMsg(null)
+    setStatusMsg(null)
+    try {
+      const pulled = await fetchProjectMaterialsForDoc(projectId)
+      if (pulled.length === 0) {
+        setStatusMsg('По цьому об’єкту ще немає списаних матеріалів зі складу')
+        return
+      }
+      setLineItems((prev) => {
+        const nonEmpty = prev.filter((x) => x.name.trim())
+        return [...nonEmpty, ...pulled]
+      })
+      setStatusMsg(`Підтягнуто ${pulled.length} позицій матеріалів зі складу`)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Помилка завантаження матеріалів зі складу')
     }
-    setLineItems((prev) => {
-      const nonEmpty = prev.filter((x) => x.name.trim())
-      return [...nonEmpty, ...pulled]
-    })
-    setStatusMsg(`Підтягнуто ${pulled.length} позицій матеріалів зі складу`)
   }
 
   const builderTotals = useMemo(() => {
@@ -200,6 +241,7 @@ export default function DocumentsSection({
       }`
 
       const created = await createCrmDocument({
+        company_id: companyId,
         doc_number: docNumber,
         doc_type: docType,
         locale_format: localeFormat,
@@ -238,8 +280,9 @@ export default function DocumentsSection({
     setStatusMsg(null)
     setUploadingFile(true)
     try {
-      const url = await uploadDocumentFile(uploadFile)
+      const uploaded = await uploadDocumentFile(uploadFile, companyId)
       const created = await createCrmDocument({
+        company_id: companyId,
         doc_number: generateDocNumber(uploadLocale, 'uploaded_file'),
         doc_type: 'uploaded_file',
         locale_format: uploadLocale,
@@ -252,7 +295,7 @@ export default function DocumentsSection({
         company_details: LOCALE_TEMPLATES[uploadLocale].defaultCompany,
         client_details: { name: '', taxId: '', address: '', phone: '', iban: '' },
         line_items: [],
-        file_url: url,
+        file_url: uploaded.url,
         file_name: uploadFile.name,
         created_by: currentUserId || null,
         created_by_name: userName,
@@ -271,18 +314,31 @@ export default function DocumentsSection({
   }
 
   async function handleStatusChange(id: string, nextStatus: DocStatus) {
-    await updateCrmDocumentStatus(id, nextStatus)
-    setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, status: nextStatus } : d)))
-    if (previewDoc?.id === id) {
-      setPreviewDoc({ ...previewDoc, status: nextStatus })
+    setErrorMsg(null)
+    setStatusMsg(null)
+    try {
+      await updateCrmDocumentStatus(id, nextStatus)
+      setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, status: nextStatus } : d)))
+      if (previewDoc?.id === id) {
+        setPreviewDoc({ ...previewDoc, status: nextStatus })
+      }
+      setStatusMsg('Статус документа оновлено')
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Помилка оновлення статусу')
     }
   }
 
   async function handleDelete(id: string) {
-    await deleteCrmDocument(id)
-    if (previewDoc?.id === id) setPreviewDoc(null)
-    setStatusMsg('Документ видалено')
-    await loadAll()
+    setErrorMsg(null)
+    setStatusMsg(null)
+    try {
+      await deleteCrmDocument(id)
+      if (previewDoc?.id === id) setPreviewDoc(null)
+      setStatusMsg('Документ видалено')
+      await loadAll()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Помилка видалення документа')
+    }
   }
 
   const projectMap = useMemo(() => {
@@ -312,22 +368,24 @@ export default function DocumentsSection({
         return `
           <tr>
             <td>${i + 1}</td>
-            <td>${item.name}</td>
-            <td>${item.unit}</td>
-            <td style="text-align:right">${item.quantity}</td>
-            <td style="text-align:right">${formatMoney(item.unit_price, doc.currency)}</td>
-            <td style="text-align:right"><b>${formatMoney(sum, doc.currency)}</b></td>
+            <td>${escapeHtml(item.name)}</td>
+            <td>${escapeHtml(item.unit)}</td>
+            <td style="text-align:right">${escapeHtml(item.quantity)}</td>
+            <td style="text-align:right">${escapeHtml(formatMoney(item.unit_price, doc.currency))}</td>
+            <td style="text-align:right"><b>${escapeHtml(formatMoney(sum, doc.currency))}</b></td>
           </tr>
         `
       })
       .join('')
+
+    const projectName = doc.project_id ? projectMap.get(doc.project_id) || '' : ''
 
     win.document.write(`
       <!doctype html>
       <html>
       <head>
         <meta charset="utf-8" />
-        <title>${doc.doc_number} — ${doc.title}</title>
+        <title>${escapeHtml(doc.doc_number)} — ${escapeHtml(doc.title)}</title>
         <style>
           body { font-family: Arial, sans-serif; color: #0f172a; padding: 32px; font-size: 13px; }
           .header { display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 20px; }
@@ -349,64 +407,72 @@ export default function DocumentsSection({
       <body>
         <div class="header">
           <div>
-            <div class="doc-title">${titleLabel}</div>
-            <div><b>№ ${doc.doc_number}</b> · ${doc.doc_date}</div>
+            <div class="doc-title">${escapeHtml(titleLabel)}</div>
+            <div><b>№ ${escapeHtml(doc.doc_number)}</b> · ${escapeHtml(doc.doc_date)}</div>
           </div>
           <div style="text-align:right">
             <b>${doc.locale_format === 'ES' ? 'ESPAÑA' : 'УКРАЇНА'}</b><br/>
-            ${doc.project_id ? projectMap.get(doc.project_id) || '' : ''}
+            ${escapeHtml(projectName)}
           </div>
         </div>
 
         <div class="parties">
           <div class="box">
-            <h4>${lbl.executor}</h4>
-            <div><b>${doc.company_details?.name || ''}</b></div>
-            <div>${lbl.taxIdLabel}: ${doc.company_details?.taxId || '—'}</div>
-            <div>${lbl.addressLabel}: ${doc.company_details?.address || '—'}</div>
-            <div>Tel: ${doc.company_details?.phone || '—'}</div>
-            <div>${lbl.ibanLabel}: ${doc.company_details?.iban || '—'}</div>
+            <h4>${escapeHtml(lbl.executor)}</h4>
+            <div><b>${escapeHtml(doc.company_details?.name || '')}</b></div>
+            <div>${escapeHtml(lbl.taxIdLabel)}: ${escapeHtml(doc.company_details?.taxId || '—')}</div>
+            <div>${escapeHtml(lbl.addressLabel)}: ${escapeHtml(doc.company_details?.address || '—')}</div>
+            <div>Tel: ${escapeHtml(doc.company_details?.phone || '—')}</div>
+            <div>${escapeHtml(lbl.ibanLabel)}: ${escapeHtml(doc.company_details?.iban || '—')}</div>
           </div>
           <div class="box">
-            <h4>${lbl.client}</h4>
-            <div><b>${doc.client_details?.name || '—'}</b></div>
-            <div>${lbl.taxIdLabel}: ${doc.client_details?.taxId || '—'}</div>
-            <div>${lbl.addressLabel}: ${doc.client_details?.address || '—'}</div>
-            <div>Tel: ${doc.client_details?.phone || '—'}</div>
+            <h4>${escapeHtml(lbl.client)}</h4>
+            <div><b>${escapeHtml(doc.client_details?.name || '—')}</b></div>
+            <div>${escapeHtml(lbl.taxIdLabel)}: ${escapeHtml(doc.client_details?.taxId || '—')}</div>
+            <div>${escapeHtml(lbl.addressLabel)}: ${escapeHtml(doc.client_details?.address || '—')}</div>
+            <div>Tel: ${escapeHtml(doc.client_details?.phone || '—')}</div>
           </div>
         </div>
 
         <table>
           <thead>
             <tr>
-              <th>${lbl.colNo}</th>
-              <th>${lbl.colName}</th>
-              <th>${lbl.colUnit}</th>
-              <th style="text-align:right">${lbl.colQty}</th>
-              <th style="text-align:right">${lbl.colPrice}</th>
-              <th style="text-align:right">${lbl.colSum}</th>
+              <th>${escapeHtml(lbl.colNo)}</th>
+              <th>${escapeHtml(lbl.colName)}</th>
+              <th>${escapeHtml(lbl.colUnit)}</th>
+              <th style="text-align:right">${escapeHtml(lbl.colQty)}</th>
+              <th style="text-align:right">${escapeHtml(lbl.colPrice)}</th>
+              <th style="text-align:right">${escapeHtml(lbl.colSum)}</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
         </table>
 
         <div class="totals">
-          <div><span>${lbl.baseLabel}:</span><span>${formatMoney(doc.subtotal_amount, doc.currency)}</span></div>
-          <div><span>${lbl.vatLabel} (${doc.vat_rate}%):</span><span>${formatMoney(doc.vat_amount, doc.currency)}</span></div>
-          <div class="grand"><span>${lbl.totalLabel}:</span><span>${formatMoney(doc.total_amount, doc.currency)}</span></div>
+          <div><span>${escapeHtml(lbl.baseLabel)}:</span><span>${escapeHtml(formatMoney(doc.subtotal_amount, doc.currency))}</span></div>
+          <div><span>${escapeHtml(lbl.vatLabel)} (${escapeHtml(doc.vat_rate)}%):</span><span>${escapeHtml(formatMoney(doc.vat_amount, doc.currency))}</span></div>
+          <div class="grand"><span>${escapeHtml(lbl.totalLabel)}:</span><span>${escapeHtml(formatMoney(doc.total_amount, doc.currency))}</span></div>
         </div>
 
-        ${doc.terms_text ? `<div class="terms">${doc.terms_text}</div>` : ''}
+        ${doc.terms_text ? `<div class="terms">${escapeHtml(doc.terms_text)}</div>` : ''}
 
         <div class="signs">
-          <div class="sign-col">${lbl.signExecutor}</div>
-          <div class="sign-col">${lbl.signClient}</div>
+          <div class="sign-col">${escapeHtml(lbl.signExecutor)}</div>
+          <div class="sign-col">${escapeHtml(lbl.signClient)}</div>
         </div>
         <script>window.onload = function() { window.print(); }</script>
       </body>
       </html>
     `)
     win.document.close()
+  }
+
+  if (!access.canView) {
+    return (
+      <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+        Доступ до розділу «Документи» закрито для вашої ролі ({userRole}).
+      </div>
+    )
   }
 
   return (
@@ -435,30 +501,32 @@ export default function DocumentsSection({
           </button>
 
           {access.canCreateAndEdit && (
-            <button
-              type="button"
-              onClick={() => setTab('builder')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                tab === 'builder'
-                  ? 'bg-slate-900 text-white shadow-2xs'
-                  : 'text-slate-700 hover:bg-white/70'
-              }`}
-            >
-              + Створити (ES / UA)
-            </button>
-          )}
+            <>
+              <button
+                type="button"
+                onClick={() => setTab('builder')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  tab === 'builder'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-700 hover:bg-white/70'
+                }`}
+              >
+                + Створити (ES / UA)
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setTab('upload')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              tab === 'upload'
-                ? 'bg-slate-900 text-white shadow-2xs'
-                : 'text-slate-700 hover:bg-white/70'
-            }`}
-          >
-            Завантажити скан / PDF
-          </button>
+              <button
+                type="button"
+                onClick={() => setTab('upload')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  tab === 'upload'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-700 hover:bg-white/70'
+                }`}
+              >
+                Завантажити скан / PDF
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -480,7 +548,6 @@ export default function DocumentsSection({
           onSubmit={handleSaveDocument}
           className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 space-y-4"
         >
-          {/* ПЕРЕМИКАЧ ФОРМАТУ: ІСПАНІЯ (ES) / УКРАЇНА (UA) */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
               1. Оберіть правовий формат документа
@@ -602,7 +669,6 @@ export default function DocumentsSection({
             </label>
           </div>
 
-          {/* РЕКВІЗИТИ СТОРІН */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
               <div className="text-xs font-bold text-slate-700">
@@ -611,9 +677,7 @@ export default function DocumentsSection({
               <input
                 type="text"
                 value={companyDetails.name}
-                onChange={(e) =>
-                  setCompanyDetails({ ...companyDetails, name: e.target.value })
-                }
+                onChange={(e) => setCompanyDetails({ ...companyDetails, name: e.target.value })}
                 placeholder="Назва компанії / ФОП / Autónomo"
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
               />
@@ -621,18 +685,14 @@ export default function DocumentsSection({
                 <input
                   type="text"
                   value={companyDetails.taxId}
-                  onChange={(e) =>
-                    setCompanyDetails({ ...companyDetails, taxId: e.target.value })
-                  }
+                  onChange={(e) => setCompanyDetails({ ...companyDetails, taxId: e.target.value })}
                   placeholder={localeFormat === 'ES' ? 'NIF / CIF' : 'ЄДРПОУ / ІПН'}
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                 />
                 <input
                   type="text"
                   value={companyDetails.iban}
-                  onChange={(e) =>
-                    setCompanyDetails({ ...companyDetails, iban: e.target.value })
-                  }
+                  onChange={(e) => setCompanyDetails({ ...companyDetails, iban: e.target.value })}
                   placeholder="IBAN"
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                 />
@@ -640,9 +700,7 @@ export default function DocumentsSection({
               <input
                 type="text"
                 value={companyDetails.address}
-                onChange={(e) =>
-                  setCompanyDetails({ ...companyDetails, address: e.target.value })
-                }
+                onChange={(e) => setCompanyDetails({ ...companyDetails, address: e.target.value })}
                 placeholder="Адреса / Dirección"
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
               />
@@ -655,9 +713,7 @@ export default function DocumentsSection({
               <input
                 type="text"
                 value={clientDetails.name}
-                onChange={(e) =>
-                  setClientDetails({ ...clientDetails, name: e.target.value })
-                }
+                onChange={(e) => setClientDetails({ ...clientDetails, name: e.target.value })}
                 placeholder="ПІБ або компанія замовника"
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
               />
@@ -665,18 +721,14 @@ export default function DocumentsSection({
                 <input
                   type="text"
                   value={clientDetails.taxId}
-                  onChange={(e) =>
-                    setClientDetails({ ...clientDetails, taxId: e.target.value })
-                  }
+                  onChange={(e) => setClientDetails({ ...clientDetails, taxId: e.target.value })}
                   placeholder={localeFormat === 'ES' ? 'DNI / NIE / CIF' : 'ЄДРПОУ / ІПН'}
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                 />
                 <input
                   type="text"
                   value={clientDetails.phone}
-                  onChange={(e) =>
-                    setClientDetails({ ...clientDetails, phone: e.target.value })
-                  }
+                  onChange={(e) => setClientDetails({ ...clientDetails, phone: e.target.value })}
                   placeholder="Телефон"
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                 />
@@ -684,16 +736,13 @@ export default function DocumentsSection({
               <input
                 type="text"
                 value={clientDetails.address}
-                onChange={(e) =>
-                  setClientDetails({ ...clientDetails, address: e.target.value })
-                }
+                onChange={(e) => setClientDetails({ ...clientDetails, address: e.target.value })}
                 placeholder="Адреса об’єкта / Dirección de obra"
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
               />
             </div>
           </div>
 
-          {/* ПОЗИЦІЇ РОБІТ ТА МАТЕРІАЛІВ */}
           <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold text-slate-800">
@@ -703,7 +752,7 @@ export default function DocumentsSection({
                 {projectId && (
                   <button
                     type="button"
-                    onClick={handlePullProjectMaterials}
+                    onClick={() => void handlePullProjectMaterials()}
                     className="px-3 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium hover:bg-emerald-100 cursor-pointer"
                   >
                     + Підтягнути матеріали зі Складу по об’єкту
@@ -786,7 +835,7 @@ export default function DocumentsSection({
                       )
                     }
                     placeholder="Ціна"
-                    className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                   />
                   {lineItems.length > 1 && (
                     <button
@@ -794,7 +843,8 @@ export default function DocumentsSection({
                       onClick={() =>
                         setLineItems((prev) => prev.filter((_, i) => i !== idx))
                       }
-                      className="px-2 py-1 text-red-600 font-bold cursor-pointer"
+                      className="px-2 py-1 text-xs text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                      aria-label="Видалити рядок"
                     >
                       ×
                     </button>
@@ -803,65 +853,80 @@ export default function DocumentsSection({
               </div>
             ))}
 
-            <div className="border-t border-slate-200 pt-2.5 flex flex-wrap justify-end gap-4 text-xs">
-              <span>
-                {LOCALE_TEMPLATES[localeFormat].printLabels.baseLabel}:{' '}
-                <b>{formatMoney(builderTotals.subtotal, currency)}</b>
-              </span>
-              <span>
-                {LOCALE_TEMPLATES[localeFormat].printLabels.vatLabel} ({vatRate}%):{' '}
-                <b>{formatMoney(builderTotals.vat, currency)}</b>
-              </span>
-              <span className="text-sm font-bold text-slate-900">
-                {LOCALE_TEMPLATES[localeFormat].printLabels.totalLabel}:{' '}
-                {formatMoney(builderTotals.total, currency)}
-              </span>
+            <div className="pt-3 border-t border-slate-200 flex flex-wrap items-end justify-between gap-4">
+              <label className="block flex-1 min-w-[240px] space-y-1">
+                <span className="text-xs font-medium text-slate-700">Назва документа (опційно)</span>
+                <input
+                  type="text"
+                  value={docTitle}
+                  onChange={(e) => setDocTitle(e.target.value)}
+                  placeholder="Наприклад: Акт виконаних робіт — Вілла 14"
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                />
+              </label>
+
+              <div className="text-right text-xs space-y-0.5 min-w-[210px]">
+                <div className="text-slate-500">
+                  База: <b>{formatMoney(builderTotals.subtotal, currency)}</b>
+                </div>
+                <div className="text-slate-500">
+                  {localeFormat === 'ES' ? 'IVA' : 'ПДВ'} ({vatRate}%):{' '}
+                  <b>{formatMoney(builderTotals.vat, currency)}</b>
+                </div>
+                <div className="text-sm font-bold text-slate-900">
+                  Разом: {formatMoney(builderTotals.total, currency)}
+                </div>
+              </div>
             </div>
           </div>
 
-          <textarea
-            rows={2}
-            value={termsText}
-            onChange={(e) => setTermsText(e.target.value)}
-            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
-          />
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">Умови / примітки</span>
+            <textarea
+              rows={3}
+              value={termsText}
+              onChange={(e) => setTermsText(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+            />
+          </label>
 
-          <div className="flex justify-end">
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('list')}
+              className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Скасувати
+            </button>
             <button
               type="submit"
               disabled={savingDoc}
-              className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
             >
-              {savingDoc
-                ? 'Формування...'
-                : `Зберегти документ (${localeFormat}) та відкрити для друку PDF`}
+              {savingDoc ? 'Збереження...' : 'Зберегти документ'}
             </button>
           </div>
         </form>
-      ) : tab === 'upload' ? (
+      ) : tab === 'upload' && access.canCreateAndEdit ? (
         <form
           onSubmit={handleUploadSubmit}
           className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 space-y-4 max-w-2xl"
         >
-          <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Завантажити підписаний акт, договір, проєкт або креслення (PDF / фото)
-          </div>
-
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Формат / Країна</span>
+              <span className="text-xs font-medium text-slate-700">Формат</span>
               <select
                 value={uploadLocale}
                 onChange={(e) => setUploadLocale(e.target.value as DocLocaleFormat)}
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               >
-                <option value="ES">España (ES)</option>
-                <option value="UA">Україна (UA)</option>
+                <option value="ES">ES (EUR)</option>
+                <option value="UA">UA (UAH)</option>
               </select>
             </label>
 
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">Об’єкт / Заявка</span>
+              <span className="text-xs font-medium text-slate-700">Об’єкт</span>
               <select
                 value={uploadProjectId}
                 onChange={(e) => setUploadProjectId(e.target.value)}
@@ -877,47 +942,62 @@ export default function DocumentsSection({
             </label>
           </div>
 
-          <input
-            type="text"
-            value={uploadTitle}
-            onChange={(e) => setUploadTitle(e.target.value)}
-            placeholder="Назва документа (напр., Підписаний Parte de Trabajo)"
-            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-          />
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">Назва скан-копії</span>
+            <input
+              type="text"
+              value={uploadTitle}
+              onChange={(e) => setUploadTitle(e.target.value)}
+              placeholder="Наприклад: Підписаний акт приймання"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+          </label>
 
-          <input
-            type="file"
-            required
-            accept="application/pdf,image/*,.doc,.docx"
-            onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
-          />
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">Файл (PDF / фото)</span>
+            <input
+              type="file"
+              required
+              accept=".pdf,image/*"
+              onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+            />
+          </label>
 
-          <button
-            type="submit"
-            disabled={uploadingFile}
-            className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
-          >
-            {uploadingFile ? 'Завантаження...' : 'Завантажити в базу'}
-          </button>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('list')}
+              className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs font-medium text-slate-700 cursor-pointer"
+            >
+              Скасувати
+            </button>
+            <button
+              type="submit"
+              disabled={uploadingFile || !uploadFile}
+              className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              {uploadingFile ? 'Завантаження...' : 'Завантажити до бази'}
+            </button>
+          </div>
         </form>
       ) : (
         <div className="space-y-4">
-          <div className="flex flex-wrap gap-2.5">
+          <div className="flex flex-wrap gap-2">
             <select
               value={filterLocale}
               onChange={(e) => setFilterLocale(e.target.value as 'all' | DocLocaleFormat)}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs sm:text-sm"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
             >
-              <option value="all">Усі формати (ES + UA)</option>
-              <option value="ES">Лише Іспанія (ES)</option>
-              <option value="UA">Лише Україна (UA)</option>
+              <option value="all">Усі формати</option>
+              <option value="ES">ES (Іспанія)</option>
+              <option value="UA">UA (Україна)</option>
             </select>
 
             <select
               value={filterProject}
               onChange={(e) => setFilterProject(e.target.value)}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs sm:text-sm"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
             >
               <option value="">Усі об’єкти</option>
               {projects.map((p) => (
@@ -928,160 +1008,134 @@ export default function DocumentsSection({
             </select>
           </div>
 
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl bg-white">
+            {visibleDocuments.length === 0 ? (
+              <div className="p-6 text-center text-sm text-slate-500">Документів поки немає</div>
+            ) : (
+              visibleDocuments.map((doc) => {
+                const st = STATUS_META[doc.status] || STATUS_META.draft
+                return (
+                  <div
+                    key={doc.id}
+                    className="p-3.5 flex flex-wrap items-center justify-between gap-3 text-sm"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs text-slate-500">{doc.doc_number}</span>
+                        <span className="font-semibold text-slate-900">{doc.title}</span>
+                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold">
+                          {doc.locale_format}
+                        </span>
+                        <span className={`text-[11px] px-2 py-0.5 rounded-md font-medium ${st.badge}`}>
+                          {st.label}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        {doc.doc_date}
+                        {doc.project_id ? ` · ${projectMap.get(doc.project_id) || 'Об’єкт'}` : ''}
+                        {doc.doc_type !== 'uploaded_file'
+                          ? ` · ${formatMoney(doc.total_amount, doc.currency)}`
+                          : ''}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {doc.file_url ? (
+                        <a
+                          href={doc.file_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50"
+                        >
+                          Відкрити файл
+                        </a>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewDoc(doc)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50 cursor-pointer"
+                          >
+                            Перегляд
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => printDocumentSheet(doc)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-medium cursor-pointer"
+                          >
+                            PDF / Друк
+                          </button>
+                        </>
+                      )}
+
+                      {access.canCreateAndEdit && (
+                        <select
+                          value={doc.status}
+                          onChange={(e) =>
+                            void handleStatusChange(doc.id, e.target.value as DocStatus)
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                        >
+                          {Object.entries(STATUS_META).map(([k, v]) => (
+                            <option key={k} value={k}>
+                              {v.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      {access.canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(doc.id)}
+                          className="px-2.5 py-1 rounded-lg text-xs text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          Видалити
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
           {previewDoc && (
-            <div className="rounded-2xl border-2 border-slate-900 bg-white p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="rounded-2xl border border-slate-300 bg-slate-50 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-xs font-bold px-2 py-0.5 rounded bg-slate-900 text-white mr-2">
-                    {previewDoc.locale_format}
-                  </span>
-                  <span className="font-bold text-slate-900">
-                    {previewDoc.doc_number} — {previewDoc.title}
-                  </span>
+                  <div className="font-bold text-slate-900">
+                    {previewDoc.doc_number} · {previewDoc.title}
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    {previewDoc.locale_format} · {previewDoc.doc_date} · Разом:{' '}
+                    {formatMoney(previewDoc.total_amount, previewDoc.currency)}
+                  </div>
                 </div>
                 <div className="flex gap-2">
-                  {previewDoc.doc_type !== 'uploaded_file' && (
-                    <button
-                      type="button"
-                      onClick={() => printDocumentSheet(previewDoc)}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
-                    >
-                      Друкувати / Зберегти PDF
-                    </button>
-                  )}
-                  {previewDoc.file_url && (
-                    <a
-                      href={previewDoc.file_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold"
-                    >
-                      Відкрити файл
-                    </a>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => printDocumentSheet(previewDoc)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium cursor-pointer"
+                  >
+                    Друк
+                  </button>
                   <button
                     type="button"
                     onClick={() => setPreviewDoc(null)}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs cursor-pointer"
                   >
                     Закрити
                   </button>
                 </div>
               </div>
+              {previewDoc.terms_text && (
+                <div className="text-xs text-slate-700 whitespace-pre-wrap rounded-xl bg-white border border-slate-200 p-3">
+                  {previewDoc.terms_text}
+                </div>
+              )}
             </div>
           )}
-
-          <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-            <table className="w-full text-left border-collapse text-xs sm:text-sm">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2.5 px-3 font-semibold">Формат / №</th>
-                  <th className="py-2.5 px-3 font-semibold">Документ / Об’єкт</th>
-                  <th className="py-2.5 px-3 font-semibold">Дата</th>
-                  {access.canViewMoney && <th className="py-2.5 px-3 font-semibold">Сума</th>}
-                  <th className="py-2.5 px-3 font-semibold">Статус</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">Дії</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleDocuments.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
-                      Документів поки немає. Створіть перший акт або кошторис у форматі ES чи UA.
-                    </td>
-                  </tr>
-                ) : (
-                  visibleDocuments.map((doc) => (
-                    <tr key={doc.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold mr-1.5 ${
-                            doc.locale_format === 'ES'
-                              ? 'bg-amber-100 text-amber-900'
-                              : 'bg-sky-100 text-sky-900'
-                          }`}
-                        >
-                          {doc.locale_format}
-                        </span>
-                        <span className="font-mono text-xs text-slate-800">{doc.doc_number}</span>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-semibold text-slate-900">{doc.title}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {doc.project_id ? projectMap.get(doc.project_id) || 'Об’єкт' : 'Загальний'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 text-xs text-slate-600">{doc.doc_date}</td>
-                      {access.canViewMoney && (
-                        <td className="py-2.5 px-3 font-semibold text-slate-900">
-                          {doc.doc_type === 'uploaded_file'
-                            ? '—'
-                            : formatMoney(doc.total_amount, doc.currency)}
-                        </td>
-                      )}
-                      <td className="py-2.5 px-3">
-                        {access.canCreateAndEdit ? (
-                          <select
-                            value={doc.status}
-                            onChange={(e) =>
-                              handleStatusChange(doc.id, e.target.value as DocStatus)
-                            }
-                            className={`rounded-lg px-2 py-1 text-xs font-medium ${
-                              STATUS_META[doc.status].badge
-                            }`}
-                          >
-                            {(Object.keys(STATUS_META) as DocStatus[]).map((st) => (
-                              <option key={st} value={st}>
-                                {STATUS_META[st].label}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <span
-                            className={`px-2 py-0.5 rounded text-xs font-medium ${
-                              STATUS_META[doc.status].badge
-                            }`}
-                          >
-                            {STATUS_META[doc.status].label}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right space-x-2">
-                        {doc.doc_type !== 'uploaded_file' ? (
-                          <button
-                            type="button"
-                            onClick={() => printDocumentSheet(doc)}
-                            className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
-                          >
-                            PDF / Друк
-                          </button>
-                        ) : doc.file_url ? (
-                          <a
-                            href={doc.file_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-xs font-semibold text-blue-600 hover:underline"
-                          >
-                            Відкрити
-                          </a>
-                        ) : null}
-
-                        {access.canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(doc.id)}
-                            className="text-xs text-red-600 hover:underline cursor-pointer"
-                          >
-                            Видалити
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
         </div>
       )}
     </div>

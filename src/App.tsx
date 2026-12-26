@@ -118,11 +118,12 @@ export default function App() {
     return loadedProfile
   }
 
-  async function loadCounts() {
-    const { data, error } = await supabase
-      .from('projects')
-      .select('kind')
-      .is('deleted_at', null)
+  async function loadCounts(companyId?: string | null) {
+    let query = supabase.from('projects').select('kind').is('deleted_at', null)
+    if (companyId) {
+      query = query.eq('company_id', companyId)
+    }
+    const { data, error } = await query
 
     if (!error && Array.isArray(data)) {
       setLargeCount(data.filter((r) => r.kind === 'large_project').length)
@@ -141,7 +142,7 @@ export default function App() {
         if (!mounted) return
         if (loaded) {
           setSession(currentSession)
-          await loadCounts()
+          await loadCounts(loaded.company_id)
         } else {
           setSession(null)
         }
@@ -156,11 +157,9 @@ export default function App() {
       void initSession(currentSession)
     })
 
-    const { data: listener } = supabase.auth.onAuthStateChange(
-      (_event, nextSession) => {
-        void initSession(nextSession)
-      }
-    )
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      void initSession(nextSession)
+    })
 
     const handleRefreshOnFocus = async () => {
       if (!mounted) return
@@ -168,7 +167,10 @@ export default function App() {
         data: { session: activeSession },
       } = await supabase.auth.getSession()
       if (activeSession?.user?.id) {
-        await loadProfile(activeSession.user.id)
+        const loaded = await loadProfile(activeSession.user.id)
+        if (loaded) {
+          await loadCounts(loaded.company_id)
+        }
       }
     }
 
@@ -271,8 +273,7 @@ export default function App() {
     return allRoles.map((r) => ROLE_LABELS[r] || r).join(' + ')
   }, [allRoles])
 
-  const hasElevatedAccess =
-    isExecutive || effectivePermissions?.can_view_finances === true
+  const hasElevatedAccess = isExecutive || effectivePermissions?.can_view_finances === true
 
   if (authLoading) {
     return (
@@ -299,7 +300,7 @@ export default function App() {
                 const loaded = await loadProfile(data.session.user.id)
                 if (loaded) {
                   setSession(data.session)
-                  await loadCounts()
+                  await loadCounts(loaded.company_id)
                 }
               }
             })
@@ -310,6 +311,7 @@ export default function App() {
   }
 
   const userName = profile?.full_name || session.user.email || 'Користувач'
+  const companyId = profile?.company_id || null
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
@@ -345,9 +347,7 @@ export default function App() {
         <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h1 className="text-base sm:text-lg font-bold text-slate-900">
-                Єдина база CRM
-              </h1>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">Єдина база CRM</h1>
               <p className="text-xs text-slate-500">
                 {session.user.email} · {roleBadgeText} ·{' '}
                 {hasElevatedAccess ? 'Розширений доступ' : 'Доступ за роллю'}
@@ -442,9 +442,7 @@ export default function App() {
                         : 'bg-slate-50/70 hover:bg-slate-100 text-slate-900 border-slate-200'
                     }`}
                   >
-                    <div className="font-semibold text-xs sm:text-sm truncate">
-                      {mod.title}
-                    </div>
+                    <div className="font-semibold text-xs sm:text-sm truncate">{mod.title}</div>
                     <div
                       className={`text-[11px] mt-0.5 line-clamp-2 ${
                         isSelected ? 'text-slate-300' : 'text-slate-500'
@@ -468,8 +466,7 @@ export default function App() {
                 userRoles={allRoles}
                 userName={userName}
                 effectivePermissions={effectivePermissions}
-            
-            />
+              />
             )}
 
             {activeModule === 'quick_requests' && canSeeQuickRequests && (
@@ -477,16 +474,18 @@ export default function App() {
                 kind="quick_request"
                 currentUserId={session.user.id}
                 isAdmin={hasElevatedAccess}
-                onDataChanged={loadCounts}
+                onDataChanged={() => void loadCounts(companyId)}
               />
             )}
 
-            {activeModule === 'clients' && <ClientsSection onDataChanged={loadCounts} />}
+            {activeModule === 'clients' && (
+              <ClientsSection onDataChanged={() => void loadCounts(companyId)} />
+            )}
 
             {activeModule === 'calendar' && (
               <CalendarSection
                 currentUserId={session.user.id}
-                onDataChanged={loadCounts}
+                onDataChanged={() => void loadCounts(companyId)}
               />
             )}
 
@@ -494,15 +493,12 @@ export default function App() {
               <TeamSection
                 currentUserId={session.user.id}
                 isAdmin={hasElevatedAccess}
-                onDataChanged={loadCounts}
+                onDataChanged={() => void loadCounts(companyId)}
               />
             )}
 
             {activeModule === 'vehicles' && (
-              <VehiclesSection
-                currentUserId={session.user.id}
-                isAdmin={hasElevatedAccess}
-              />
+              <VehiclesSection currentUserId={session.user.id} isAdmin={hasElevatedAccess} />
             )}
 
             {activeModule === 'warehouse' && (
@@ -510,7 +506,7 @@ export default function App() {
                 currentUserId={session.user.id}
                 userRole={primaryRole}
                 userName={userName}
-               
+                companyId={companyId}
               />
             )}
 
@@ -520,6 +516,7 @@ export default function App() {
                 userRole={primaryRole}
                 userRoles={allRoles}
                 userName={userName}
+                companyId={companyId}
                 effectivePermissions={effectivePermissions}
               />
             )}
@@ -529,7 +526,8 @@ export default function App() {
                 currentUserId={session.user.id}
                 userRole={primaryRole}
                 userName={userName}
-               
+                companyId={companyId}
+                effectivePermissions={effectivePermissions}
               />
             )}
 
